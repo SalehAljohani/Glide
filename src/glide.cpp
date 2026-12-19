@@ -253,6 +253,7 @@ struct FontEntry { int fam; float px; Font* f; };
 static vector<FontEntry> gFonts;
 // fam 0 = text, 1 = semibold
 static Font* GetFont(int fam, float px) {
+    px = std::max(1.f, roundf(px));   // whole-pixel sizes hint cleanly; fractional ones look soft
     for (auto& e : gFonts) if (e.fam == fam && fabsf(e.px - px) < 0.01f) return e.f;
     static const wchar_t* names[] = { L"Segoe UI Variable Text", L"Segoe UI Variable Text Semibold" };
     static const wchar_t* fallback[] = { L"Segoe UI", L"Segoe UI Semibold" };
@@ -281,7 +282,12 @@ static void Txt(Graphics& g, const wstring& s, const RectF& r, Font* f, const Co
     sf.SetAlignment(ha); sf.SetLineAlignment(va);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
     SolidBrush b(c);
-    g.DrawString(s.c_str(), (INT)s.size(), f, r, &sf, &b);
+    // Prep's half-pixel offset (good for shapes) and fractional origins put glyphs between pixels, which blurs them
+    PixelOffsetMode pm = g.GetPixelOffsetMode();
+    g.SetPixelOffsetMode(PixelOffsetModeNone);
+    RectF rr(roundf(r.X), roundf(r.Y), roundf(r.Width), roundf(r.Height));
+    g.DrawString(s.c_str(), (INT)s.size(), f, rr, &sf, &b);
+    g.SetPixelOffsetMode(pm);
 }
 static float TextWidth(Graphics& g, const wstring& s, Font* f) {
     RectF m; g.MeasureString(s.c_str(), (INT)s.size(), f, PointF(0, 0), &m);
@@ -1568,6 +1574,7 @@ static void UpdateNotch() {
 }
 
 // ------------------------------------------------------------------ show / hide / animation
+static void FlyoutHook(bool on);
 // Frames are paced by DwmFlush in the message loop (one per display refresh) and only while something moves.
 static void Frame() {
     double now = Now();
@@ -1581,6 +1588,7 @@ static void Frame() {
             ShowWindow(gDock, SW_HIDE);
             ShowWindow(gDockGlass, SW_HIDE);
             gVisible = false;
+            FlyoutHook(false);
             KillTimer(gDock, T_HIDECHECK);
             KillTimer(gDock, T_TICK);
             gFrameOn = false;
@@ -1635,6 +1643,7 @@ static void Show(bool sticky = false) {
     ShowWindow(gDockGlass, SW_SHOWNOACTIVATE);
     ShowWindow(gDock, SW_SHOWNOACTIVATE);
     gVisible = true;
+    FlyoutHook(true);
     SetTimer(gDock, T_HIDECHECK, 100, nullptr);
     SetTimer(gDock, T_TICK, 15000, nullptr);
     Kick();
@@ -1825,6 +1834,45 @@ static void ApplyTaskbar() {
     }
     ShowTray(true);
     ApplyWorkArea();
+}
+// Windows places Start, Search, the notification centre and Quick Settings next to the (hidden) taskbar strip,
+// which is narrower than the dock, so they open under its edge. While the dock is shown, slide them left by the
+// difference, so they keep the gap from the dock that Windows gives them from the taskbar. Start is drawn inside
+// a window as wide as the screen, so the test is where a window's right edge sits, not its size. Windows doesn't
+// always re-place a flyout on the next open, so only windows still at Windows' own spot (within dx/2 of the
+// taskbar) move: repeated opens and Glide restarts can't walk them further left.
+static HWINEVENTHOOK gFlyHooks[2];
+static bool IsShellFlyoutHost(DWORD pid) {
+    static std::map<DWORD, bool> cache;
+    auto f = cache.find(pid);
+    if (f != cache.end()) return f->second;
+    wstring p = ProcessPath(pid);
+    const wchar_t* n = PathFindFileNameW(p.c_str());
+    bool yes = !_wcsicmp(n, L"StartMenuExperienceHost.exe") || !_wcsicmp(n, L"SearchHost.exe") ||
+               !_wcsicmp(n, L"ShellExperienceHost.exe") || !_wcsicmp(n, L"ShellHost.exe");
+    return cache[pid] = yes;
+}
+static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idChild, DWORD, DWORD) {
+    if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!IsShellFlyoutHost(pid)) return;
+    RECT r;
+    if (!GetWindowRect(h, &r)) return;
+    // the (hidden) taskbar keeps its rect; the work area can't be trusted, since Glide resets it to the whole screen
+    HWND tb = ExplorerTrayWindow();
+    RECT t;
+    if (!tb || !GetWindowRect(tb, &t) || t.left < (gMon.left + gMon.right) / 2) return;   // taskbar not on the right
+    LONG dx = t.left - gPanelScr.left;
+    if (dx <= 0 || r.right > t.left || r.right <= t.left - dx / 2) return;   // reaches the screen edge, or already moved
+    SetWindowPos(h, nullptr, r.left - dx, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void FlyoutHook(bool on) {
+    for (int i = 0; i < 2; i++) {
+        if (gFlyHooks[i]) { UnhookWinEvent(gFlyHooks[i]); gFlyHooks[i] = nullptr; }
+        DWORD ev = i ? EVENT_OBJECT_UNCLOAKED : EVENT_OBJECT_SHOW;
+        if (on) gFlyHooks[i] = SetWinEventHook(ev, ev, nullptr, FlyEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
 }
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
     ShowTray(false);   // never leave the user without a taskbar
