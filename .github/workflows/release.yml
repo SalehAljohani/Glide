@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: windows-2022  # VS 2022, same toolchain as local builds; VS 2026 rejects the C++/WinRT coroutine header
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build Glide.exe
         shell: cmd
