@@ -2016,7 +2016,8 @@ static bool HandleSettings(int cmd) {
     case C_AUTOSTART: SetAutoStart(!AutoStartOn()); return true;
     case C_THEME0: case C_THEME1: case C_THEME2: gCfg.theme = cmd - C_THEME0; SaveConfig(); ReloadAll(); return true;
     case C_SIZE_S: case C_SIZE_M: case C_SIZE_L:
-        gCfg.iconSize = cmd == C_SIZE_S ? 32 : cmd == C_SIZE_M ? 48 : 64;   // sizes icons ship hand-drawn frames for SaveConfig(); ReloadAll(); return true;
+        gCfg.iconSize = cmd == C_SIZE_S ? 32 : cmd == C_SIZE_M ? 48 : 64;   // sizes icons ship hand-drawn frames for
+        break;
     case C_EDIT: Open(L"notepad.exe", (L"\"" + gCfgPath + L"\"").c_str()); return true;
     case C_RELOAD: LoadConfig(); ReloadAll(); return true;
     case C_QUIT: DestroyWindow(gDock); return true;
