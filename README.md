@@ -1,5 +1,10 @@
 # Glide
 
+> [!NOTE]
+> **AI disclaimer:** Glide was built with the help of AI coding tools (Claude).
+> The code was reviewed and tested by the maintainer, but please report anything that looks off in
+> [Issues](https://github.com/SalehAljohani/Glide/issues).
+
 A small native dock for the right edge of the screen that replaces the Windows taskbar.
 It stays hidden until you push the mouse against the right edge, then glides in.
 
