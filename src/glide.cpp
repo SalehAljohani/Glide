@@ -1837,9 +1837,11 @@ static void ApplyTaskbar() {
 }
 // Windows places Start, Search, the notification centre and Quick Settings next to the (hidden) taskbar strip,
 // which is narrower than the dock, so they open under its edge. While the dock is shown, slide them left by the
-// difference: they keep the same gap from the dock that Windows gives them from the taskbar.
+// difference, so they keep the gap from the dock that Windows gives them from the taskbar. Start is drawn inside
+// a window as wide as the screen, so the test is where a window's right edge sits, not its size. Windows doesn't
+// always re-place a flyout on the next open, so only windows still at Windows' own spot (within dx/2 of the
+// taskbar) move: repeated opens and Glide restarts can't walk them further left.
 static HWINEVENTHOOK gFlyHooks[2];
-static std::map<HWND, POINT> gFlyMoved;   // where we last put each flyout, so a re-show at that spot is left alone
 static bool IsShellFlyoutHost(DWORD pid) {
     static std::map<DWORD, bool> cache;
     auto f = cache.find(pid);
@@ -1856,16 +1858,14 @@ static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idC
     GetWindowThreadProcessId(h, &pid);
     if (!IsShellFlyoutHost(pid)) return;
     RECT r;
-    if (!GetWindowRect(h, &r) || r.right - r.left >= (gMon.right - gMon.left) / 2) return;   // not a side flyout
-    auto m = gFlyMoved.find(h);
-    if (m != gFlyMoved.end() && m->second.x == r.left && m->second.y == r.top) return;
-    RECT wa;
-    if (gWorkChanged) wa = gWorkOrig; else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    if (r.right < wa.right - (LONG)S(40)) return;   // not placed against the taskbar edge
-    LONG dx = (wa.right - gPanelScr.left) + (LONG)gMargin;   // dock is wider than the strip by this much
-    if (dx <= 0) return;
+    if (!GetWindowRect(h, &r)) return;
+    // the (hidden) taskbar keeps its rect; the work area can't be trusted, since Glide resets it to the whole screen
+    HWND tb = ExplorerTrayWindow();
+    RECT t;
+    if (!tb || !GetWindowRect(tb, &t) || t.left < (gMon.left + gMon.right) / 2) return;   // taskbar not on the right
+    LONG dx = t.left - gPanelScr.left;
+    if (dx <= 0 || r.right > t.left || r.right <= t.left - dx / 2) return;   // reaches the screen edge, or already moved
     SetWindowPos(h, nullptr, r.left - dx, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    gFlyMoved[h] = { r.left - dx, r.top };
 }
 static void FlyoutHook(bool on) {
     for (int i = 0; i < 2; i++) {
