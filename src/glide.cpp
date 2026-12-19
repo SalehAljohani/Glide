@@ -1576,7 +1576,7 @@ static void UpdateNotch() {
 }
 
 // ------------------------------------------------------------------ show / hide / animation
-static void FlyoutHook(bool on);
+static bool ShellFlyoutFocused();
 // Frames are paced by DwmFlush in the message loop (one per display refresh) and only while something moves.
 static void Frame() {
     double now = Now();
@@ -1590,7 +1590,6 @@ static void Frame() {
             ShowWindow(gDock, SW_HIDE);
             ShowWindow(gDockGlass, SW_HIDE);
             gVisible = false;
-            FlyoutHook(false);
             KillTimer(gDock, T_HIDECHECK);
             KillTimer(gDock, T_TICK);
             gFrameOn = false;
@@ -1645,7 +1644,6 @@ static void Show(bool sticky = false) {
     ShowWindow(gDockGlass, SW_SHOWNOACTIVATE);
     ShowWindow(gDock, SW_SHOWNOACTIVATE);
     gVisible = true;
-    FlyoutHook(true);
     SetTimer(gDock, T_HIDECHECK, 100, nullptr);
     SetTimer(gDock, T_TICK, 15000, nullptr);
     Kick();
@@ -1693,7 +1691,8 @@ static void HideCheck() {
     z.left -= (LONG)S(14); z.right = gMon.right; z.top -= (LONG)S(10); z.bottom += (LONG)S(10);
     bool in = PtInRect(&z, pt) || (gPopKind && PtInRect(&gPopRect, pt));
     if (in) gEntered = true;
-    if (gMenuOpen || gDragging || gSliderDrag || GetCapture() == gDock || (gSticky && !gEntered) || now < gPeekUntil) in = true;
+    if (gMenuOpen || gDragging || gSliderDrag || GetCapture() == gDock || (gSticky && !gEntered) || now < gPeekUntil ||
+        ShellFlyoutFocused()) in = true;
     if (in) gLastInside = now;
     else if ((now - gLastInside) * 1000 >= gCfg.hideDelay) Hide();
 }
@@ -1843,22 +1842,31 @@ static void ApplyTaskbar() {
 // a window as wide as the screen, so the test is where a window's right edge sits, not its size. Windows doesn't
 // always re-place a flyout on the next open, so only windows still at Windows' own spot (within dx/2 of the
 // taskbar) move: repeated opens and Glide restarts can't walk them further left.
+// Start and Search (the Win key, Win+S) also bring the hidden dock out, as they would the taskbar, and the dock
+// stays while a shell flyout has focus. So the hooks stay on while the dock is hidden; they only wake on OS events.
 static HWINEVENTHOOK gFlyHooks[2];
-static bool IsShellFlyoutHost(DWORD pid) {
-    static std::map<DWORD, bool> cache;
+// 0 = not a shell flyout host, 1 = notification centre / Quick Settings, 2 = Start or Search
+static int ShellFlyoutHost(DWORD pid) {
+    static std::map<DWORD, int> cache;
     auto f = cache.find(pid);
     if (f != cache.end()) return f->second;
     wstring p = ProcessPath(pid);
     const wchar_t* n = PathFindFileNameW(p.c_str());
-    bool yes = !_wcsicmp(n, L"StartMenuExperienceHost.exe") || !_wcsicmp(n, L"SearchHost.exe") ||
-               !_wcsicmp(n, L"ShellExperienceHost.exe") || !_wcsicmp(n, L"ShellHost.exe");
-    return cache[pid] = yes;
+    int k = !_wcsicmp(n, L"StartMenuExperienceHost.exe") || !_wcsicmp(n, L"SearchHost.exe") ? 2
+          : !_wcsicmp(n, L"ShellExperienceHost.exe") || !_wcsicmp(n, L"ShellHost.exe") ? 1 : 0;
+    return cache[pid] = k;
+}
+static bool ShellFlyoutFocused() {
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    return fg && GetWindowThreadProcessId(fg, &pid) && ShellFlyoutHost(pid);
 }
 static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idChild, DWORD, DWORD) {
     if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h) return;
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
-    if (!IsShellFlyoutHost(pid)) return;
+    int host = ShellFlyoutHost(pid);
+    if (!host) return;
     RECT r;
     if (!GetWindowRect(h, &r)) return;
     // the (hidden) taskbar keeps its rect; the work area can't be trusted, since Glide resets it to the whole screen
@@ -1866,7 +1874,9 @@ static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idC
     RECT t;
     if (!tb || !GetWindowRect(tb, &t) || t.left < (gMon.left + gMon.right) / 2) return;   // taskbar not on the right
     LONG dx = t.left - gPanelScr.left;
-    if (dx <= 0 || r.right > t.left || r.right <= t.left - dx / 2) return;   // reaches the screen edge, or already moved
+    if (dx <= 0 || r.right > t.left) return;   // reaches the screen edge
+    if (host == 2 && !(gVisible && gSlideTarget == 1) && FullscreenLevel() < 2) Show();
+    if (!gVisible || r.right <= t.left - dx / 2) return;   // already moved
     SetWindowPos(h, nullptr, r.left - dx, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 static void FlyoutHook(bool on) {
@@ -2604,6 +2614,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     AddOwnTrayIcon();
     ApplyTaskbar();
     EnsureStartMenuEntry();
+    FlyoutHook(true);
 
     gPeekUntil = Now() + 1.2;   // brief peek on start so you can see it's running
     Show();
@@ -2636,6 +2647,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     RevokeDragDrop(gEdge);
     DeregisterShellHookWindow(gDock);
     if (gTbHook) UnhookWinEvent(gTbHook);
+    FlyoutHook(false);
     ShowTray(false);
     RestoreWorkArea();
     ClearPopRows();
