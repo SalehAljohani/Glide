@@ -11,6 +11,16 @@ It stays hidden until you push the mouse against the right edge, then glides in.
   Only the icon under the mouse grows. Animations are synced to the display refresh.
   Follows Windows dark/light mode and your accent colour.
 
+## Install
+
+Download the latest build from [Releases](https://github.com/SalehAljohani/Glide/releases):
+
+- **`Glide-<version>-setup.exe`**: installs for your user only (no admin prompt), adds a Start menu entry
+  and can start Glide when you sign in. Uninstall from Settings → Apps.
+- **`Glide-<version>-portable.zip`**: unzip anywhere and run `Glide.exe`. Turn on "Start with Windows" in its settings if you want.
+
+Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-signed: choose **More info → Run anyway**.
+
 ## Using it
 
 | Where | Click | Right-click | Other |
