@@ -236,10 +236,10 @@ struct Surface {
         if (dc) { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); }
         dc = nullptr; bmp = old = nullptr; bits = nullptr; w = h = 0;
     }
-    void Present(HWND hw, int x, int y) {
+    void Present(HWND hw, int x, int y, BYTE alpha = 255) {
         POINT src = { 0, 0 }, dst = { x, y };
         SIZE sz = { w, h };
-        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
         UpdateLayeredWindow(hw, nullptr, &dst, &sz, dc, &src, 0, &bf, ULW_ALPHA);
     }
 };
@@ -1549,9 +1549,24 @@ static int PopHit(float x, float y) {
 }
 
 // ------------------------------------------------------------------ attention notch (visible while hidden)
+// OLED-safe: the notch pulses a few times when a window first asks for attention, then goes away, so no static
+// colour sits on the screen edge. The dock keeps the attention dot. The pulse timer only runs while the notch shows.
 static Surface gNotchSurf;
+static bool gNotchPending;   // a window asked for attention and the notch hasn't pulsed for it yet
+static double gNotchStart;
+static POINT gNotchPos;
+static const double NOTCH_PULSE = 1.4, NOTCH_PULSES = 3;   // seconds per pulse, pulses
+static void HideNotch() { KillTimer(gNotch, 1); ShowWindow(gNotch, SW_HIDE); }
+static LRESULT CALLBACK NotchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m != WM_TIMER) return DefWindowProcW(h, m, w, l);
+    double t = Now() - gNotchStart;
+    if (t >= NOTCH_PULSE * NOTCH_PULSES) { gNotchPending = false; HideNotch(); return 0; }
+    float a = 0.5f - 0.5f * cosf((float)(t / NOTCH_PULSE) * 6.2831853f);   // 0 -> 1 -> 0 each pulse
+    gNotchSurf.Present(gNotch, gNotchPos.x, gNotchPos.y, (BYTE)(255 * a));
+    return 0;
+}
 static void UpdateNotch() {
-    if (gVisible || gAttention.empty()) { ShowWindow(gNotch, SW_HIDE); return; }
+    if (gVisible || gAttention.empty() || !gNotchPending) { HideNotch(); return; }
     RebuildModel();
     const Item* hit = nullptr;
     for (auto& it : gItems) if (it.attention) { hit = &it; break; }
@@ -1570,9 +1585,11 @@ static void UpdateNotch() {
         }
         FillRound(g, Color(255, 255, 165, 55), RectF(w - S(5.5f), S(6), S(11), h - S(12)), S(2.5f));
     }
-    int y = (int)lroundf(gPanelScr.top + hit->top + hit->h / 2 - h / 2.f);
-    gNotchSurf.Present(gNotch, gMon.right - w, y);
+    gNotchPos = { gMon.right - w, (int)lroundf(gPanelScr.top + hit->top + hit->h / 2 - h / 2.f) };
+    gNotchSurf.Present(gNotch, gNotchPos.x, gNotchPos.y, 0);
     SetWindowPos(gNotch, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    gNotchStart = Now();
+    SetTimer(gNotch, 1, 30, nullptr);
 }
 
 // ------------------------------------------------------------------ show / hide / animation
@@ -1640,7 +1657,8 @@ static void Show(bool sticky = false) {
     gSlide = 0; gSlideTarget = 1;
     RenderDock();
     PlaceDock();
-    ShowWindow(gNotch, SW_HIDE);
+    gNotchPending = false;   // the dock shows the attention dot itself
+    HideNotch();
     ShowWindow(gDockGlass, SW_SHOWNOACTIVATE);
     ShowWindow(gDock, SW_SHOWNOACTIVATE);
     gVisible = true;
@@ -2406,7 +2424,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HWND win = (HWND)l;
         int code = (int)(w & 0x7FFF);
         if (w == HSHELL_FLASH) {
-            if (gAttention.insert(win).second && !gVisible) UpdateNotch();
+            if (gAttention.insert(win).second && !gVisible) { gNotchPending = true; UpdateNotch(); }
         } else if (code == HSHELL_WINDOWACTIVATED) {
             if (gAttention.erase(win) && !gVisible) UpdateNotch();
             SetWindowPos(gEdge, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -2585,7 +2603,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     Register(L"GlideDock", DockProc);
     Register(L"GlidePop", PopProc);
     Register(L"GlideEdge", EdgeProc);
-    Register(L"GlideNotch", DefWindowProcW);
+    Register(L"GlideNotch", NotchProc);
     gDockGlass = MakeWnd(L"GlideGlass", 0);
     gDock = MakeWnd(L"GlideDock", WS_EX_LAYERED);
     gPopGlass = MakeWnd(L"GlideGlass", 0);

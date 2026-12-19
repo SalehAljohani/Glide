@@ -37,7 +37,8 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 - **Running apps:** a dot means running, and a pill marks the app in front.
   Apps that are open but not pinned appear under the first divider.
 - **Attention:** when an app flashes for attention (for example a Discord message), its dot turns orange.
-  While the dock is hidden, a small orange marker appears on the screen edge at that app's height.
+  While the dock is hidden, a small orange marker pulses on the screen edge at that app's height for a few
+  seconds, then goes away so nothing static stays lit (safe for OLED screens).
 - **Drag and drop:**
   - Drag a file onto an app to open it there.
   - Hold a dragged file over a running app to bring that app's window forward.
