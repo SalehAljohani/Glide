@@ -78,7 +78,7 @@ static void Open(const wchar_t* what, const wchar_t* args = nullptr) { ShellExec
 
 // ------------------------------------------------------------------ config
 struct Config {
-    int iconSize = 48, hoverZoom = 116, showDelay = 80, hideDelay = 350, theme = 0;
+    int iconSize = 44, hoverZoom = 116, showDelay = 80, hideDelay = 350, theme = 0;
     bool previews = true, hideTaskbar = true;
     vector<wstring> pins;
 };
@@ -137,11 +137,13 @@ static void LoadConfig() {
             if (f != INVALID_HANDLE_VALUE) { WORD bom = 0xFEFF; DWORD w; WriteFile(f, &bom, 2, &w, nullptr); CloseHandle(f); }
         } else {
             CfgPut(L"Dock", L"HoverZoom", L"116");   // the old defaults magnified much more and used a size icons are not drawn at
-            CfgPut(L"Dock", L"IconSize", L"48");
+            CfgPut(L"Dock", L"IconSize", L"44");
         }
     }
     gCfg = Config();
-    gCfg.iconSize = std::clamp(CfgInt(L"IconSize", 48), 24, 96);
+    gCfg.iconSize = std::clamp(CfgInt(L"IconSize", 44), 24, 96);
+    // the menu used to offer 32 / 48 / 64, which felt too far apart: move those saved choices to the new steps
+    if (gCfg.iconSize == 32) gCfg.iconSize = 36; else if (gCfg.iconSize == 48) gCfg.iconSize = 44; else if (gCfg.iconSize == 64) gCfg.iconSize = 56;
     gCfg.hoverZoom = std::clamp(CfgInt(L"HoverZoom", 116), 100, 160);
     gCfg.showDelay = std::clamp(CfgInt(L"ShowDelay", 80), 0, 2000);
     gCfg.hideDelay = std::clamp(CfgInt(L"HideDelay", 350), 0, 5000);
@@ -1996,9 +1998,9 @@ static void AppendSettings(HMENU s) {
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 0 ? MF_CHECKED : 0), C_THEME0, L"Follow Windows");
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 1 ? MF_CHECKED : 0), C_THEME1, L"Dark");
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 2 ? MF_CHECKED : 0), C_THEME2, L"Light");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 32 ? MF_CHECKED : 0), C_SIZE_S, L"Small");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 48 ? MF_CHECKED : 0), C_SIZE_M, L"Medium");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 64 ? MF_CHECKED : 0), C_SIZE_L, L"Large");
+    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 36 ? MF_CHECKED : 0), C_SIZE_S, L"Small");
+    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 44 ? MF_CHECKED : 0), C_SIZE_M, L"Medium");
+    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 56 ? MF_CHECKED : 0), C_SIZE_L, L"Large");
     AppendMenuW(s, MF_STRING | (gCfg.hoverZoom > 100 ? MF_CHECKED : 0), C_ZOOM, L"Magnify on hover");
     AppendMenuW(s, MF_STRING | (gCfg.previews ? MF_CHECKED : 0), C_PREVIEWS, L"Window previews on hover");
     AppendMenuW(s, MF_STRING | (gCfg.hideTaskbar ? MF_CHECKED : 0), C_HIDETB, L"Hide the Windows taskbar");
@@ -2026,7 +2028,7 @@ static bool HandleSettings(int cmd) {
     case C_AUTOSTART: SetAutoStart(!AutoStartOn()); return true;
     case C_THEME0: case C_THEME1: case C_THEME2: gCfg.theme = cmd - C_THEME0; SaveConfig(); ReloadAll(); return true;
     case C_SIZE_S: case C_SIZE_M: case C_SIZE_L:
-        gCfg.iconSize = cmd == C_SIZE_S ? 32 : cmd == C_SIZE_M ? 48 : 64;   // sizes icons ship hand-drawn frames for
+        gCfg.iconSize = cmd == C_SIZE_S ? 36 : cmd == C_SIZE_M ? 44 : 56;   // even ~25% steps: 32 felt tiny and 48 already felt large
         break;
     case C_EDIT: Open(L"notepad.exe", (L"\"" + gCfgPath + L"\"").c_str()); return true;
     case C_RELOAD: LoadConfig(); ReloadAll(); return true;
