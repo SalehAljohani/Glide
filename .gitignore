@@ -17,3 +17,4 @@ obj/
 # OS
 Thumbs.db
 desktop.ini
+dist/

@@ -1,0 +1,62 @@
+; Inno Setup script for Glide. Per-user install: no admin prompt.
+; Build: iscc /DVersion=0.1.0 installer\glide.iss  (after build.cmd); output goes to dist\
+#ifndef Version
+  #define Version "0.0.0"
+#endif
+
+[Setup]
+AppId={{6E3F2B1C-9A47-4D8E-B5C2-3F1A7D9E0C54}
+AppName=Glide
+AppVersion={#Version}
+AppPublisher=Glide
+AppPublisherURL=https://github.com/SalehAljohani/Glide
+DefaultDirName={localappdata}\Programs\Glide
+DisableProgramGroupPage=yes
+DisableDirPage=yes
+PrivilegesRequired=lowest
+OutputDir=..\dist
+OutputBaseFilename=Glide-{#Version}-setup
+SetupIconFile=..\src\glide.ico
+UninstallDisplayIcon={app}\Glide.exe
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.22000
+
+[Tasks]
+Name: autostart; Description: "Start Glide when I sign in"
+
+[Files]
+Source: "..\Glide.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"
+Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"
+
+[Icons]
+; Same shortcut Glide makes for itself on first run
+Name: "{userprograms}\Glide"; Filename: "{app}\Glide.exe"
+
+[Registry]
+; Same value Glide's own "Start with Windows" setting writes, so the two stay in step
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Glide"; ValueData: """{app}\Glide.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+Filename: "{app}\Glide.exe"; Description: "Start Glide now"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+; Quit cleanly so the Windows taskbar comes back
+Filename: "{app}\Glide.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitGlide"
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
+
+[Code]
+// Quit a running Glide before its exe is replaced (it restores the taskbar on quit).
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var Code: Integer;
+begin
+  if FileExists(ExpandConstant('{app}\Glide.exe')) then
+    Exec(ExpandConstant('{app}\Glide.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;

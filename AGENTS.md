@@ -47,6 +47,14 @@ Watch CPU in Task Manager while the dock is hidden; it must stay at 0.
   stays at ~0, and RAM, handles and threads don't grow compared with `main`.
 - Merge to `main` anything that works without breaking the tool or its performance; no extra sign-off needed.
 
+## Releasing
+
+1. Bump the version in `src/glide.rc` (`FILEVERSION`, `PRODUCTVERSION` and the two strings) and merge to `main`.
+2. Tag `main` and push the tag: `git tag v0.2.0` then `git push origin v0.2.0`.
+3. `.github/workflows/release.yml` builds on GitHub's Windows runner and publishes the release with
+   `Glide-<ver>-portable.zip` and `Glide-<ver>-setup.exe` (Inno Setup, `installer/glide.iss`), with notes
+   generated from the merged PRs. Edit the notes on GitHub afterwards if you want.
+
 ## Working with Claude (and other agents)
 
 - One fresh thread (chat) per job, resolved when the job is done. Start a fresh thread for the next job
