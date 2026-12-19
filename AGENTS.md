@@ -43,6 +43,9 @@ Watch CPU in Task Manager while the dock is hidden; it must stay at 0.
 
 - `main` is stable. Work on a branch: `fix/<topic>` or `feature/<topic>`, then open a PR to `main`.
 - Small commits with messages that explain *why*; they are the project's notes.
+- Every fix or feature's acceptance criteria include a performance check: Glide's CPU while the dock is hidden
+  stays at ~0, and RAM, handles and threads don't grow compared with `main`.
+- Merge to `main` anything that works without breaking the tool or its performance; no extra sign-off needed.
 
 ## Working with Claude (and other agents)
 
