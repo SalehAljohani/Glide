@@ -2313,7 +2313,12 @@ static int RunMenu(HMENU m) {
     RenderDock();
     HWND prev = GetForegroundWindow();
     SetForegroundWindow(gDock);
-    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, gDock, nullptr);
+    // open clear of the dock with the same gap as its popups, never under it; Windows flips it to stay on screen
+    TPMPARAMS tp = { sizeof tp };
+    tp.rcExclude = gPanelScr;
+    tp.rcExclude.left -= (LONG)S(12);
+    pt.x = std::min(pt.x, tp.rcExclude.left);
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
     PostMessageW(gDock, WM_NULL, 0, 0);
     gMenuRows.clear();
     gMenuSurf.Free();
