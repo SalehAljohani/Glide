@@ -5,7 +5,7 @@ Guide for AI coding agents (Claude, Codex, etc.) and new contributors working on
 ## What this is
 
 Glide is a native Windows 11 dock for the right screen edge that replaces the taskbar.
-C++17 / Win32 / GDI+ / DWM, one small exe, no runtime. See `README.md` for features.
+C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small exe, no runtime. See `README.md` for features.
 
 ## Hard rules
 
