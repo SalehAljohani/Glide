@@ -1,5 +1,5 @@
 // Glide: a lightweight, auto-hiding dock for the right edge of the screen.
-// Native Win32 + GDI+ + DWM. While the dock is hidden nothing polls: no timers run and no frames are drawn.
+// Native Win32 + GDI+ + DirectWrite + DWM. While the dock is hidden nothing polls: no timers run and no frames are drawn.
 // It only wakes on OS events (shell hook, the 1px edge trigger, tray / sound / network callbacks, hotkey).
 
 #define UNICODE
@@ -25,6 +25,8 @@
 namespace Gdiplus { using std::max; using std::min; }
 #include <objidl.h>
 #include <gdiplus.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include "system.h"
 #include "tray.h"
 #include "icons.h"
@@ -32,6 +34,8 @@ namespace Gdiplus { using std::max; using std::min; }
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -251,20 +255,88 @@ static void Prep(Graphics& g) {
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 }
 
-struct FontEntry { int fam; float px; Font* f; };
-static vector<FontEntry> gFonts;
-// fam 0 = text, 1 = semibold
-static Font* GetFont(int fam, float px) {
+// Text goes through DirectWrite + Direct2D, like the Windows 11 shell. GDI+ DrawString placed each glyph at a
+// fractional pixel position, so stems straddled two pixels and text looked soft no matter how the box was rounded.
+// Fonts are DirectWrite text formats; Txt draws with a software Direct2D DC target bound to just the text's box
+// on the surface being painted (gTextSurf), so it blends into the premultiplied layer in paint order.
+struct TFont { int fam; float px; IDWriteTextFormat* fmt; };
+static IDWriteFactory* gDW;
+static ID2D1Factory* gD2D;
+static ID2D1DCRenderTarget* gTextRT;
+static ID2D1SolidColorBrush* gTextBrush;
+static IDWriteRenderingParams* gTextParams;
+static IDWriteInlineObject* gEllipsis;
+static Surface* gTextSurf;   // set by the Render* function that is painting
+static vector<TFont*> gFonts;
+
+static bool TextInit() {
+    if (gDW) return true;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW))) { gDW = nullptr; return false; }
+    // grayscale (ClearType needs an opaque background), symmetric smoothing, the user's gamma and contrast
+    IDWriteRenderingParams* def = nullptr;
+    if (SUCCEEDED(gDW->CreateRenderingParams(&def))) {
+        gDW->CreateCustomRenderingParams(def->GetGamma(), def->GetEnhancedContrast(), 0.f, DWRITE_PIXEL_GEOMETRY_FLAT,
+                                         DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &gTextParams);
+        def->Release();
+    }
+    return true;
+}
+static bool TextTarget() {
+    if (gTextRT) return true;
+    if (!TextInit()) return false;
+    if (!gD2D && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &gD2D))) { gD2D = nullptr; return false; }
+    // software: the boxes are tiny, and a GPU target would mean a readback per string
+    D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+    if (FAILED(gD2D->CreateDCRenderTarget(&p, &gTextRT))) { gTextRT = nullptr; return false; }
+    gTextRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if (gTextParams) gTextRT->SetTextRenderingParams(gTextParams);
+    gTextRT->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &gTextBrush);
+    return true;
+}
+template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+// fam 0 = text, 1 = semibold; px is in device pixels (the targets run at 96 DPI, so DIPs are pixels)
+static TFont* GetFont(int fam, float px) {
     px = std::max(1.f, roundf(px));   // whole-pixel sizes hint cleanly; fractional ones look soft
-    for (auto& e : gFonts) if (e.fam == fam && fabsf(e.px - px) < 0.01f) return e.f;
-    static const wchar_t* names[] = { L"Segoe UI Variable Text", L"Segoe UI Variable Text Semibold" };
-    static const wchar_t* fallback[] = { L"Segoe UI", L"Segoe UI Semibold" };
-    Font* f = new Font(names[fam], px, FontStyleRegular, UnitPixel);
-    if (f->GetLastStatus() != Ok) { delete f; f = new Font(fallback[fam], px, FontStyleRegular, UnitPixel); }
-    gFonts.push_back({ fam, px, f });
+    for (auto* e : gFonts) if (e->fam == fam && fabsf(e->px - px) < 0.01f) return e;
+    TFont* f = new TFont{ fam, px, nullptr };
+    if (TextInit()) {
+        const wchar_t* name = L"Segoe UI Variable Text";   // Windows 11; Segoe UI everywhere else
+        IDWriteFontCollection* fc = nullptr;
+        if (SUCCEEDED(gDW->GetSystemFontCollection(&fc))) {
+            UINT32 idx; BOOL ok = FALSE;
+            fc->FindFamilyName(name, &idx, &ok);
+            if (!ok) name = L"Segoe UI";
+            fc->Release();
+        }
+        gDW->CreateTextFormat(name, nullptr, fam ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                              DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"", &f->fmt);
+        if (f->fmt) {
+            f->fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (!gEllipsis) gDW->CreateEllipsisTrimmingSign(f->fmt, &gEllipsis);
+            DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            f->fmt->SetTrimming(&tr, gEllipsis);
+        }
+    }
+    gFonts.push_back(f);
     return f;
 }
-static void ClearFonts() { for (auto& e : gFonts) delete e.f; gFonts.clear(); }
+static void ClearFonts() {
+    for (auto* e : gFonts) { SafeRelease(e->fmt); delete e; }
+    gFonts.clear();
+    SafeRelease(gEllipsis);   // made from one of the formats; rebuilt with the next one
+}
+static void TextShutdown() {
+    ClearFonts();
+    SafeRelease(gTextBrush); SafeRelease(gTextRT); SafeRelease(gTextParams); SafeRelease(gD2D); SafeRelease(gDW);
+}
+
+static IDWriteTextLayout* Layout(const wstring& s, TFont* f, float w, float h) {
+    IDWriteTextLayout* l = nullptr;
+    if (f && f->fmt && gDW) gDW->CreateTextLayout(s.c_str(), (UINT32)s.size(), f->fmt, std::max(w, 0.f), std::max(h, 0.f), &l);
+    return l;
+}
 
 static void AddRound(GraphicsPath& p, const RectF& r, float rad) {
     float d = std::min(rad * 2, std::min(r.Width, r.Height));
@@ -278,22 +350,37 @@ static void AddRound(GraphicsPath& p, const RectF& r, float rad) {
 static void FillRound(Graphics& g, const Brush* b, const RectF& r, float rad) { GraphicsPath p; AddRound(p, r, rad); g.FillPath(b, &p); }
 static void FillRound(Graphics& g, Color c, const RectF& r, float rad) { SolidBrush b(c); FillRound(g, &b, r, rad); }
 
-static void Txt(Graphics& g, const wstring& s, const RectF& r, Font* f, const Color& c,
+static void Txt(Graphics& g, const wstring& s, const RectF& r, TFont* f, const Color& c,
                 StringAlignment ha = StringAlignmentNear, StringAlignment va = StringAlignmentCenter) {
-    StringFormat sf(StringFormatFlagsNoWrap);
-    sf.SetAlignment(ha); sf.SetLineAlignment(va);
-    sf.SetTrimming(StringTrimmingEllipsisCharacter);
-    SolidBrush b(c);
-    // Prep's half-pixel offset (good for shapes) and fractional origins put glyphs between pixels, which blurs them
-    PixelOffsetMode pm = g.GetPixelOffsetMode();
-    g.SetPixelOffsetMode(PixelOffsetModeNone);
-    RectF rr(roundf(r.X), roundf(r.Y), roundf(r.Width), roundf(r.Height));
-    g.DrawString(s.c_str(), (INT)s.size(), f, rr, &sf, &b);
-    g.SetPixelOffsetMode(pm);
+    if (s.empty() || !gTextSurf || !gTextSurf->dc || !TextTarget()) return;
+    // the text's box, in whole pixels and clipped to the surface; D2D only copies this much in and out
+    RECT bx = { (LONG)floorf(r.X), (LONG)floorf(r.Y), (LONG)ceilf(r.GetRight()), (LONG)ceilf(r.GetBottom()) };
+    bx.left = std::max(bx.left, 0L); bx.top = std::max(bx.top, 0L);
+    bx.right = std::min(bx.right, (LONG)gTextSurf->w); bx.bottom = std::min(bx.bottom, (LONG)gTextSurf->h);
+    if (bx.right <= bx.left || bx.bottom <= bx.top) return;
+    IDWriteTextLayout* l = Layout(s, f, roundf(r.Width), roundf(r.Height));
+    if (!l) return;
+    l->SetTextAlignment(ha == StringAlignmentCenter ? DWRITE_TEXT_ALIGNMENT_CENTER : ha == StringAlignmentFar ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+    l->SetParagraphAlignment(va == StringAlignmentCenter ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER : va == StringAlignmentFar ? DWRITE_PARAGRAPH_ALIGNMENT_FAR : DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    // centring can leave the line at a half pixel; snap its top to the pixel grid so the baseline is crisp
+    DWRITE_TEXT_METRICS tm = {};
+    float oy = roundf(r.Y);
+    if (SUCCEEDED(l->GetMetrics(&tm))) oy += roundf(tm.top) - tm.top;
+    g.Flush(FlushIntentionSync);   // GDI+ must finish what is under the text first
+    if (FAILED(gTextRT->BindDC(gTextSurf->dc, &bx))) { l->Release(); return; }
+    gTextRT->BeginDraw();
+    gTextBrush->SetColor(D2D1::ColorF(c.GetR() / 255.f, c.GetG() / 255.f, c.GetB() / 255.f, c.GetA() / 255.f));
+    gTextRT->DrawTextLayout(D2D1::Point2F(roundf(r.X) - bx.left, oy - bx.top), l, gTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (gTextRT->EndDraw() == D2DERR_RECREATE_TARGET) { SafeRelease(gTextBrush); SafeRelease(gTextRT); }
+    l->Release();
 }
-static float TextWidth(Graphics& g, const wstring& s, Font* f) {
-    RectF m; g.MeasureString(s.c_str(), (INT)s.size(), f, PointF(0, 0), &m);
-    return m.Width;
+static float TextWidth(Graphics&, const wstring& s, TFont* f) {
+    IDWriteTextLayout* l = Layout(s, f, 100000.f, 1000.f);
+    if (!l) return 0;
+    DWRITE_TEXT_METRICS tm = {};
+    l->GetMetrics(&tm);
+    l->Release();
+    return ceilf(tm.widthIncludingTrailingWhitespace);
 }
 
 // ------------------------------------------------------------------ vector icons (Fluent UI System Icons)
@@ -909,7 +996,7 @@ static void DrawStartLogo(Graphics& g, float cx, float cy, float size, bool dim)
 static void DrawClock(Graphics& g, float px, float cy) {
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t t[32] = {}, d[32] = {};
-    Font* ft = GetFont(1, S(12.5f));
+    TFont* ft = GetFont(1, S(12.5f));
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 32);
     if (TextWidth(g, t, ft) > gPanelW - S(4)) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d", d, 32, nullptr);
@@ -939,7 +1026,7 @@ static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
         size_t n = VisibleTrayCount();
         if (n) {
             wstring s = std::to_wstring(n);
-            Font* f = GetFont(1, S(9.5f));
+            TFont* f = GetFont(1, S(9.5f));
             float w = std::max(S(14), TextWidth(g, s, f) + S(4)), h = S(14);
             RectF b(R(box.GetRight() - w / 2), R(box.Y - S(5)), w, h);
             FillRound(g, gAccent, b, h / 2);
@@ -1001,7 +1088,7 @@ static void DrawLabel(Graphics& g, int i, float px, float py) {
     const Item& it = gItems[i];
     wstring s = LabelFor(it);
     if (s.empty()) return;
-    Font* f = GetFont(0, S(13));
+    TFont* f = GetFont(0, S(13));
     float w = R(std::min(TextWidth(g, s, f) + S(22), S(300))), h = R(S(28)), a = S(6), rad = S(7);
     float iconLeft = px + gPanelW / 2 - gIcon * std::max(1.f, it.zoom) / 2;
     float right = R(std::min(px, iconLeft) - S(10)), x = right - w, cy = R(py + it.top + it.h / 2), y = cy - h / 2;
@@ -1049,6 +1136,7 @@ static void RenderDock() {
     {
         Bitmap bm(gLayerW, gLayerH, gLayerW * 4, PixelFormat32bppPARGB, gDockSurf.bits);
         Graphics g(&bm);
+        gTextSurf = &gDockSurf;
         g.Clear(Color(0, 0, 0, 0));
         Prep(g);
         float px = PanelX(), py = gOver;
@@ -1066,6 +1154,8 @@ static void RenderDock() {
         if (gHover >= 0 && gHover < (int)gItems.size()) DrawItem(g, gHover, px, py);   // the magnified one on top
         if (gHover >= 0 && gHover < (int)gItems.size() && !gMenuOpen && !(gPopKind && gPopKey == gItems[gHover].key))
             DrawLabel(g, gHover, px, py);
+        g.Flush(FlushIntentionSync);
+        gTextSurf = nullptr;
     }
     gDockSurf.Present(gDock, gMon.right - gLayerW + SlideDx(), gPanelScr.top - (int)gOver);
 }
@@ -1176,9 +1266,9 @@ static void Toggle(Graphics& g, const RectF& r, bool on, bool hover) {
 static void PaintControl(Graphics* gp) {
     gHots.clear();
     float W = gPopW = R(S(320)), pad = S(14), x0 = pad, x1 = W - pad, y = S(10);
-    Font* fTitle = GetFont(1, S(13.5f));
-    Font* fSub = GetFont(0, S(12));
-    Font* fRow = GetFont(0, S(13));
+    TFont* fTitle = GetFont(1, S(13.5f));
+    TFont* fSub = GetFont(0, S(12));
+    TFont* fRow = GetFont(0, S(13));
     auto hot = [&](const RectF& r, int id, int arg = 0) { gHots.push_back({ r, id, arg }); return HotIs(id, arg); };
     auto hoverBg = [&](const RectF& r) { if (gp) FillRound(*gp, HoverColor(), r, S(7)); };
     auto divider = [&] {
@@ -1307,8 +1397,8 @@ static void PaintTray(Graphics* gp) {
     gTrayView.clear();
     for (size_t i = 0; i < icons.size(); i++) if (!icons[i].hidden) gTrayView.push_back(i);
     float W = gPopW = R(S(290)), pad = S(12), x0 = pad, x1 = W - pad, y = S(10);
-    Font* fTitle = GetFont(1, S(13.5f));
-    Font* fRow = GetFont(0, S(13));
+    TFont* fTitle = GetFont(1, S(13.5f));
+    TFont* fRow = GetFont(0, S(13));
     if (gp) {
         Txt(*gp, L"Background apps", RectF(x0, y, x1 - x0, S(24)), fTitle, Fg());
         Txt(*gp, std::to_wstring(gTrayView.size()), RectF(x0, y, x1 - x0, S(24)), GetFont(0, S(12)), Fg(130), StringAlignmentFar);
@@ -1343,6 +1433,7 @@ static void RenderPopup() {
     {
         Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gPopSurf.bits);
         Graphics g(&bm);
+        gTextSurf = &gPopSurf;
         g.Clear(Color(0, 0, 0, 0));
         Prep(g);
         SolidBrush hit(Color(1, 0, 0, 0));
@@ -1392,6 +1483,8 @@ static void RenderPopup() {
                 if (sw) Txt(g, r.sub, RectF(r.rc.GetRight() - sw - S(6), r.rc.Y, sw, r.rc.Height), GetFont(0, S(11)), Fg(140), StringAlignmentFar);
             }
         }
+        g.Flush(FlushIntentionSync);
+        gTextSurf = nullptr;
     }
     gPopSurf.Present(gPop, gPopRect.left, gPopRect.top);
 }
@@ -2692,7 +2785,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gIconCache.clear();
     gWndIcons.clear();
     for (auto& p : gIcoPaths) delete p;
-    ClearFonts();
+    TextShutdown();
     GdiplusShutdown(gtok);
     OleUninitialize();
     ReleaseMutex(mtx);
