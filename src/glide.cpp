@@ -497,12 +497,109 @@ static Bitmap* TrashBitmap(bool full, int px) {
     return b;
 }
 
+// Packaged (Store / MSIX) apps: the shell hands out the "plated" tile, the logo on a solid square, which nothing
+// else in the dock looks like. The taskbar uses the transparent altform-unplated (or lightunplated) art instead.
+static const PROPERTYKEY PK_PackageInstallPath = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 15 };
+static const PROPERTYKEY PK_TileSmallLogoPath = { { 0x86D40B4D, 0x9069, 0x443C, { 0x81, 0x9A, 0x2A, 0x54, 0x09, 0x0D, 0xCC, 0xEC } }, 2 };
+static Bitmap* UnplatedIcon(const wstring& parsing, int px) {
+    IShellItem2* si = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(parsing.c_str(), nullptr, IID_PPV_ARGS(&si)))) return nullptr;
+    wstring logo, root;
+    PWSTR s;
+    if (SUCCEEDED(si->GetString(PK_TileSmallLogoPath, &s))) { logo = s; CoTaskMemFree(s); }
+    if (SUCCEEDED(si->GetString(PK_PackageInstallPath, &s))) { root = s; CoTaskMemFree(s); }
+    si->Release();
+    if (logo.empty()) return nullptr;
+    if (PathIsRelativeW(logo.c_str())) { if (root.empty()) return nullptr; logo = root + L"\\" + logo; }
+    size_t slash = logo.find_last_of(L"\\/"), dot = logo.rfind(L'.');
+    if (slash == wstring::npos || dot == wstring::npos || dot < slash) return nullptr;
+    wstring dir = logo.substr(0, slash + 1), stem = logo.substr(slash + 1, dot - slash - 1);
+    // e.g. Square44x44Logo.targetsize-48_altform-unplated.png; take the smallest frame >= px, else the largest
+    auto pick = [&](const wchar_t* form) {
+        wstring best; int bestN = 0;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + stem + L".*" + form + L"*.png").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return best;
+        do {
+            const wchar_t* t = wcsstr(fd.cFileName, L"targetsize-");
+            if (!t) continue;
+            int n = _wtoi(t + 11);
+            if (n <= 0) continue;
+            bool better = best.empty() || (n >= px ? (bestN < px || n < bestN) : (bestN < px && n > bestN));
+            if (better) { best = dir + fd.cFileName; bestN = n; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return best;
+    };
+    wstring file = gDark ? L"" : pick(L"altform-lightunplated");
+    if (file.empty()) file = pick(L"altform-unplated");
+    if (file.empty()) return nullptr;
+    Bitmap src(file.c_str());
+    if (src.GetLastStatus() != Ok || !src.GetWidth()) return nullptr;
+    Bitmap* b = new Bitmap(px, px, PixelFormat32bppPARGB);
+    Graphics g(b);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.DrawImage(&src, Rect(0, 0, px, px), 0, 0, (INT)src.GetWidth(), (INT)src.GetHeight(), UnitPixel);
+    return b;
+}
+
+// Bounding box of the visible art (alpha > 20)
+static bool ArtBox(Bitmap* b, Rect& box) {
+    int w = (int)b->GetWidth(), h = (int)b->GetHeight(), x0 = w, y0 = h, x1 = -1, y1 = -1;
+    BitmapData d; Rect r(0, 0, w, h);
+    if (b->LockBits(&r, ImageLockModeRead, PixelFormat32bppPARGB, &d) != Ok) return false;
+    for (int y = 0; y < h; y++) {
+        const BYTE* row = (const BYTE*)d.Scan0 + (size_t)y * d.Stride;
+        for (int x = 0; x < w; x++) if (row[x * 4 + 3] > 20) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+    }
+    b->UnlockBits(&d);
+    if (x1 < 0) return false;
+    box = Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    return true;
+}
+
+static Bitmap* LoadDockIcon(const wstring& src, int px) {
+    if (src == L"trash:0" || src == L"trash:1") return TrashBitmap(src[6] == L'1', px);
+    if (StartsWithI(src, kAppsFolder)) if (Bitmap* b = UnplatedIcon(src, px)) return b;
+    return ShellIcon(src, px);
+}
+
+// Icons whose art runs edge to edge (Discord, Brave, ...) look bigger and heavier than Windows' own, which leave
+// a margin. Those are fetched again a little smaller, so the shell still picks and scales the frame (no blur from
+// us), and every dock icon is centred on its art, so narrow shapes aren't off-centre.
+static const float kArtMax = 0.92f;   // art may fill at most this much of the icon box
+static Bitmap* FitIcon(const wstring& src, int px) {
+    Bitmap* b = LoadDockIcon(src, px);
+    if (!b || px < 24) return b;   // small list icons stay as they are
+    Rect a;
+    if (!ArtBox(b, a)) return b;
+    int span = std::max(a.Width, a.Height), limit = (int)floorf(px * kArtMax);
+    if (span > limit) {
+        int inner = (int)floorf(px * (float)limit / span);
+        Bitmap* s = inner >= 16 ? LoadDockIcon(src, inner) : nullptr;
+        Rect sa;
+        if (s && ArtBox(s, sa)) { delete b; b = s; a = sa; }
+        else delete s;
+    }
+    int ox = (px - a.Width) / 2 - a.X, oy = (px - a.Height) / 2 - a.Y;
+    if (!ox && !oy && (int)b->GetWidth() == px && (int)b->GetHeight() == px) return b;
+    Bitmap* out = new Bitmap(px, px, PixelFormat32bppPARGB);
+    {
+        Graphics g(out);
+        g.Clear(Color(0, 0, 0, 0));
+        g.DrawImage(b, Rect(ox, oy, (INT)b->GetWidth(), (INT)b->GetHeight()), 0, 0, (INT)b->GetWidth(), (INT)b->GetHeight(), UnitPixel);
+    }
+    delete b;
+    return out;
+}
+
 static std::map<wstring, Bitmap*> gIconCache;   // "px|source"
 static Bitmap* CachedIcon(const wstring& src, int px) {
     wstring k = std::to_wstring(px) + L"|" + src;
     auto it = gIconCache.find(k);
     if (it != gIconCache.end()) return it->second;
-    Bitmap* b = src == L"trash:0" || src == L"trash:1" ? TrashBitmap(src[6] == L'1', px) : ShellIcon(src, px);
+    Bitmap* b = FitIcon(src, px);
     gIconCache[k] = b;
     return b;
 }
