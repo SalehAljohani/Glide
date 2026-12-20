@@ -2314,11 +2314,18 @@ static vector<KillTarget> KillTargets(const Item& it) {
         if (path.empty() || NeverKill(path)) continue;
         all.insert(r);
     }
-    // children (helpers, renderers) go with their app; repeat until no new ones turn up
+    // children (helpers, renderers) go with their app; repeat until no new ones turn up. A child with
+    // its own dock icon (a game started from Steam, a program started from a terminal) is a separate
+    // app: it and whatever it started are left alone.
+    std::set<DWORD> otherApps;
+    vector<HWND> tops;
+    EnumWindows(EnumTop, (LPARAM)&tops);
+    for (HWND h : tops)
+        if (std::find(it.wins.begin(), it.wins.end(), h) == it.wins.end()) { DWORD pid = GetWinInfo(h).pid; if (pid && !all.count(pid)) otherApps.insert(pid); }
     for (bool grew = true; grew;) {
         grew = false;
         for (auto& [pid, par] : parent)
-            if (!all.count(pid) && all.count(par) && pid != gSelfPid && pid > 4) { all.insert(pid); grew = true; }
+            if (!all.count(pid) && all.count(par) && !otherApps.count(pid) && pid != gSelfPid && pid > 4) { all.insert(pid); grew = true; }
     }
     for (DWORD pid : all) {
         wstring path = ProcessPath(pid);
