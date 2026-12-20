@@ -568,7 +568,7 @@ static Bitmap* LoadDockIcon(const wstring& src, int px) {
 // Icons whose art runs edge to edge (Discord, Brave, ...) look bigger and heavier than Windows' own, which leave
 // a margin. Those are fetched again a little smaller, so the shell still picks and scales the frame (no blur from
 // us), and every dock icon is centred on its art, so narrow shapes aren't off-centre.
-static const float kArtMax = 0.92f;   // art may fill at most this much of the icon box
+static const float kArtMax = 0.84f;   // art may fill at most this much of the icon box (matches the Start logo)
 static Bitmap* FitIcon(const wstring& src, int px) {
     Bitmap* b = LoadDockIcon(src, px);
     if (!b || px < 24) return b;   // small list icons stay as they are
@@ -1082,7 +1082,7 @@ static wstring LabelFor(const Item& it) {
 }
 
 static void DrawStartLogo(Graphics& g, float cx, float cy, float size, bool dim) {
-    float L = R(size * 0.58f), gap = R(std::max(1.f, L * 0.07f)), q = (L - gap) / 2;
+    float L = R(size * 0.72f), gap = R(std::max(1.f, L * 0.07f)), q = (L - gap) / 2;
     float x0 = R(cx - L / 2), y0 = R(cy - L / 2);
     LinearGradientBrush br(PointF(x0, y0), PointF(x0 + L, y0 + L),
                            dim ? Color(255, 40, 140, 210) : Color(255, 80, 205, 255),
@@ -1102,7 +1102,8 @@ static void DrawClock(Graphics& g, float px, float cy) {
 }
 
 static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
-    RectF box = IcoBox(cx, cy, R(S(20)));
+    // grows with the icon size so the controls keep the same weight as the app icons
+    RectF box = IcoBox(cx, cy, R(std::min(std::max(S(20), gIcon * 0.6f), S(28))));
     Color on = Fg(235), off = Fg(120);
     switch (it.kind) {
     case KNet:
