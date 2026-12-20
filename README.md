@@ -35,7 +35,7 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 |---|---|---|---|
 | Right screen edge | (hover) shows the dock | | **Win + `** toggles it from the keyboard. Over a fullscreen app, hold the pointer at the edge a moment |
 | Start logo | Start menu (opens on the right) | power-user menu, Task Manager, Settings, Taskbar settings | |
-| App icon | open; if open, focus it; if focused, minimise; several windows: cycle | recent files, new window, run as admin, keep in / remove from dock, move up/down, open file location, close all windows | middle-click or Shift+click: new window. Hover: live window previews (click to switch, × or middle-click to close) |
+| App icon | open; if open, focus it; if focused, minimise; several windows: cycle | recent files, new window, run as admin, keep in / remove from dock, move up/down, open file location, close all windows, **End task** (force-ends the app and its helper processes right away, also when it only runs in the tray) | middle-click or Shift+click: new window. Hover: live window previews (click to switch, × or middle-click to close) |
 | Downloads (and any pinned folder) | recent-files stack, newest first | open, remove, move | right-click a file in the stack: open / show in folder |
 | Recycle Bin | open | empty (Windows asks first) | |
 | Network / Bluetooth / Speaker | control centre: Wi-Fi on/off and networks, Ethernet status, Bluetooth on/off, volume slider, mute, output device | the matching Settings page | scroll on the speaker: volume |
