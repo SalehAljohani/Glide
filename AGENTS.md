@@ -26,6 +26,7 @@ C++17 / Win32 / GDI+ / DWM, one small exe, no runtime. See `README.md` for featu
 | `build.cmd` | builds `Glide.exe` |
 | `tools/rebuild-and-restart.ps1` | dev loop: quit, rebuild, start |
 | `tools/test-notch.ps1` | checks the attention notch pulses then disappears, and idle CPU/RAM |
+| `tools/test-start-close.ps1` | times how long closing Start takes to settle (Windows vs the dock), and idle CPU/RAM |
 
 ## Build and test
 
