@@ -1758,9 +1758,13 @@ static void AppClick(int i, bool newInstance) {
     else Activate(it.wins.back());                                     // cycle through the app's windows
 }
 
+static bool ShellFlyoutFocused();
 static void OnClick(int i, bool shift) {
     if (i < 0 || i >= (int)gItems.size()) return;
     Item& it = gItems[i];
+    // Start, Search and Quick Settings sit above every topmost window, so a dock popup would open under them.
+    // The dock never takes focus, so the flyout still has it: Esc closes it first, as a click on the taskbar would.
+    if (it.kind != KStart && it.kind != KClock && ShellFlyoutFocused()) SendKeys({ VK_ESCAPE });
     bool same = gPopKey == it.key;
     switch (it.kind) {
     case KStart: ClosePopup(); SendKeys({ VK_LWIN }); break;
