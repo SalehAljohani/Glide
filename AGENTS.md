@@ -56,6 +56,11 @@ Watch CPU in Task Manager while the dock is hidden; it must stay at 0.
    `Glide-<ver>-portable.zip` and `Glide-<ver>-setup.exe` (Inno Setup, `installer/glide.iss`), with notes
    generated from the merged PRs. Edit the notes on GitHub afterwards if you want.
 
+Updates are manual: users run the new `setup.exe` over the old one. Keep the installer's `AppId` unchanged so it
+upgrades in place (it quits Glide, waits for it to exit, replaces the files and starts it again; settings live in
+`%APPDATA%\Glide` and are never touched). A possible future step is a lightweight "update available" check
+against the GitHub Releases API (once at startup, no polling); there is no auto-updater on purpose.
+
 ## Working with Claude (and other agents)
 
 - One fresh thread (chat) per job, resolved when the job is done. Start a fresh thread for the next job
