@@ -812,6 +812,7 @@ static float PanelX() { return (float)gLayerW - gMargin - gPanelW; }   // panel 
 
 // ------------------------------------------------------------------ state
 static bool gVisible, gFrameOn, gDirty, gTracking, gMenuOpen, gDragging, gShowPending, gSticky, gEntered;
+static bool gByStart, gStartFocused, gFastHide;   // shown by Start/Search; which then had focus; hiding in a quick slide
 static float gSlide = 0, gSlideTarget = 0;
 static double gLastFrame, gLastInside, gPeekUntil;
 static int gHover = -1, gPressed = -1;
@@ -1601,7 +1602,7 @@ static void Frame() {
     gLastFrame = now;
     bool more = false, redraw = gDirty;
     if (gSlide != gSlideTarget) {
-        float step = dt / (gSlideTarget > gSlide ? 0.26f : 0.2f);
+        float step = dt / (gSlideTarget > gSlide ? 0.26f : gFastHide ? 0.1f : 0.2f);
         gSlide = gSlideTarget > gSlide ? std::min(1.f, gSlide + step) : std::max(0.f, gSlide - step);
         if (gSlide == 0 && gSlideTarget == 0) {
             ShowWindow(gDock, SW_HIDE);
@@ -1646,6 +1647,7 @@ static void Show(bool sticky = false) {
     KillTimer(gDock, T_SHOW);
     gShowPending = false;
     gSticky = sticky;
+    gByStart = gStartFocused = gFastHide = false;
     gEntered = false;
     gLastInside = Now();
     if (gVisible) { gSlideTarget = 1; Kick(); return; }
@@ -1667,8 +1669,9 @@ static void Show(bool sticky = false) {
     Kick();
 }
 
-static void Hide() {
+static void Hide(bool fast = false) {
     if (!gVisible || gSlideTarget == 0) return;
+    gFastHide = fast;
     ClosePopup();
     gSlideTarget = 0;
     gHover = gPressed = -1;
@@ -1709,9 +1712,11 @@ static void HideCheck() {
     z.left -= (LONG)S(14); z.right = gMon.right; z.top -= (LONG)S(10); z.bottom += (LONG)S(10);
     bool in = PtInRect(&z, pt) || (gPopKind && PtInRect(&gPopRect, pt));
     if (in) gEntered = true;
-    if (gMenuOpen || gDragging || gSliderDrag || GetCapture() == gDock || (gSticky && !gEntered) || now < gPeekUntil ||
-        ShellFlyoutFocused()) in = true;
+    bool fly = ShellFlyoutFocused();
+    if (fly && gByStart) gStartFocused = true;
+    if (gMenuOpen || gDragging || gSliderDrag || GetCapture() == gDock || (gSticky && !gEntered) || now < gPeekUntil || fly) in = true;
     if (in) gLastInside = now;
+    else if (gStartFocused && !gEntered) Hide(true);   // Start brought it out and has closed: leave with it, no linger
     else if ((now - gLastInside) * 1000 >= gCfg.hideDelay) Hide();
 }
 
@@ -1866,7 +1871,7 @@ static void ApplyTaskbar() {
 // taskbar) move: repeated opens and Glide restarts can't walk them further left.
 // Start and Search (the Win key, Win+S) also bring the hidden dock out, as they would the taskbar, and the dock
 // stays while a shell flyout has focus. So the hooks stay on while the dock is hidden; they only wake on OS events.
-static HWINEVENTHOOK gFlyHooks[2];
+static HWINEVENTHOOK gFlyHooks[3];
 // 0 = not a shell flyout host, 1 = notification centre / Quick Settings, 2 = Start or Search
 static int ShellFlyoutHost(DWORD pid) {
     static std::map<DWORD, int> cache;
@@ -1897,13 +1902,21 @@ static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idC
     if (!tb || !GetWindowRect(tb, &t) || t.left < (gMon.left + gMon.right) / 2) return;   // taskbar not on the right
     LONG dx = t.left - gPanelScr.left;
     if (dx <= 0 || r.right > t.left) return;   // reaches the screen edge
-    if (host == 2 && !(gVisible && gSlideTarget == 1) && FullscreenLevel() < 2) Show();
+    if (host == 2 && !(gVisible && gSlideTarget == 1) && FullscreenLevel() < 2) { Show(); gByStart = true; }
     if (!gVisible || r.right <= t.left - dx / 2) return;   // already moved
     SetWindowPos(h, nullptr, r.left - dx, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
+// Focus moved (Start or Search closing): if they brought the dock out, check now instead of on the next 100 ms tick.
+static void CALLBACK FgEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (gByStart && gVisible && gSlideTarget == 1) HideCheck();
+}
 static void FlyoutHook(bool on) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         if (gFlyHooks[i]) { UnhookWinEvent(gFlyHooks[i]); gFlyHooks[i] = nullptr; }
+        if (i == 2) {
+            if (on) gFlyHooks[2] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, FgEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            continue;
+        }
         DWORD ev = i ? EVENT_OBJECT_UNCLOAKED : EVENT_OBJECT_SHOW;
         if (on) gFlyHooks[i] = SetWinEventHook(ev, ev, nullptr, FlyEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
