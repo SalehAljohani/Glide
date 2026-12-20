@@ -42,21 +42,33 @@ Name: "{userprograms}\Glide"; Filename: "{app}\Glide.exe"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Glide"; ValueData: """{app}\Glide.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\Glide.exe"; Description: "Start Glide now"; Flags: nowait postinstall skipifsilent
-
-[UninstallRun]
-; Quit cleanly so the Windows taskbar comes back
-Filename: "{app}\Glide.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitGlide"
+Filename: "{app}\Glide.exe"; Description: "Start Glide now"; Flags: nowait postinstall
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
 
 [Code]
-// Quit a running Glide before its exe is replaced (it restores the taskbar on quit).
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var Code: Integer;
+// Quit a running Glide cleanly (it restores the Windows taskbar) before its exe is replaced or removed.
+// --quit only posts WM_CLOSE, so wait up to 10 s for the dock's singleton mutex to go away.
+procedure QuitGlide();
+var Code, I: Integer;
 begin
   if FileExists(ExpandConstant('{app}\Glide.exe')) then
     Exec(ExpandConstant('{app}\Glide.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  I := 0;
+  while CheckForMutexes('Local\Glide.Dock.Singleton') and (I < 100) do begin
+    Sleep(100);
+    I := I + 1;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  QuitGlide();
   Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then QuitGlide();
 end;

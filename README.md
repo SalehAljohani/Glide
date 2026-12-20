@@ -24,6 +24,9 @@ Download the latest build from [Releases](https://github.com/SalehAljohani/Glide
   and can start Glide when you sign in. Uninstall from Settings → Apps.
 - **`Glide-<version>-portable.zip`**: unzip anywhere and run `Glide.exe`. Turn on "Start with Windows" in its settings if you want.
 
+**Updating:** download the new `setup.exe` and run it. It closes Glide, replaces it in place and starts it again;
+your pins and settings are kept.
+
 Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-signed: choose **More info → Run anyway**.
 
 ## Using it
