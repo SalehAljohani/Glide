@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -374,7 +375,7 @@ static void Txt(Graphics& g, const wstring& s, const RectF& r, TFont* f, const C
     if (gTextRT->EndDraw() == D2DERR_RECREATE_TARGET) { SafeRelease(gTextBrush); SafeRelease(gTextRT); }
     l->Release();
 }
-static float TextWidth(Graphics&, const wstring& s, TFont* f) {
+static float TextWidth(const wstring& s, TFont* f) {
     IDWriteTextLayout* l = Layout(s, f, 100000.f, 1000.f);
     if (!l) return 0;
     DWRITE_TEXT_METRICS tm = {};
@@ -382,6 +383,7 @@ static float TextWidth(Graphics&, const wstring& s, TFont* f) {
     l->Release();
     return ceilf(tm.widthIncludingTrailingWhitespace);
 }
+static float TextWidth(Graphics&, const wstring& s, TFont* f) { return TextWidth(s, f); }
 
 // ------------------------------------------------------------------ vector icons (Fluent UI System Icons)
 static GraphicsPath* gIcoPaths[I_COUNT];
@@ -2202,8 +2204,109 @@ enum {
 static void UpdateMetrics();
 static void ReloadAll();
 
+// The menus are ordinary Win32 popup menus (keyboard, submenus and dismissal come for free) with owner-drawn
+// rows, sized and spaced like Windows 11's own shell menus (Win+X): 32 px rows, 14 px text, rounded hover.
+// Rows are only measured and painted while a menu is open; nothing is kept afterwards.
+struct MenuRow { wstring text; HMENU sub = nullptr; bool sep = false, header = false, checked = false, disabled = false, gutter = false; };
+static std::deque<MenuRow> gMenuRows;
+static Surface gMenuSurf;
+static HBRUSH gMenuBrush;
+static COLORREF MenuBg() { return gDark ? RGB(44, 44, 44) : RGB(249, 249, 249); }
+static void OwnerDrawMenu(HMENU m) {
+    int n = GetMenuItemCount(m);
+    bool gutter = false;
+    for (int k = 0; k < n; k++) if (GetMenuState(m, k, MF_BYPOSITION) & MF_CHECKED) gutter = true;
+    for (int k = 0; k < n; k++) {
+        wchar_t buf[512] = {};
+        MENUITEMINFOW mi = { sizeof mi };
+        mi.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_ID | MIIM_STRING;
+        mi.dwTypeData = buf; mi.cch = ARRAYSIZE(buf) - 1;
+        if (!GetMenuItemInfoW(m, k, TRUE, &mi)) continue;
+        MenuRow& r = gMenuRows.emplace_back();
+        r.text = buf; r.sub = mi.hSubMenu; r.gutter = gutter;
+        r.sep = (mi.fType & MFT_SEPARATOR) != 0;
+        r.checked = (mi.fState & MFS_CHECKED) != 0;
+        r.disabled = (mi.fState & MFS_DISABLED) != 0;
+        r.header = r.disabled && !mi.wID && !mi.hSubMenu && !r.sep;   // greyed, command-less rows are section titles
+        MENUITEMINFOW od = { sizeof od };
+        od.fMask = MIIM_FTYPE | MIIM_DATA;
+        od.fType = (mi.fType & ~MFT_STRING) | MFT_OWNERDRAW;
+        od.dwItemData = (ULONG_PTR)&r;
+        SetMenuItemInfoW(m, k, TRUE, &od);
+        if (r.sub) OwnerDrawMenu(r.sub);
+    }
+    // the frame around the rows (its top and bottom padding) in the same colour as the rows
+    MENUINFO inf = { sizeof inf };
+    inf.fMask = MIM_BACKGROUND;
+    inf.hbrBack = gMenuBrush;
+    SetMenuInfo(m, &inf);
+}
+static TFont* MenuFont(const MenuRow& r) { return r.header ? GetFont(1, S(12)) : GetFont(0, S(14)); }
+static void MeasureMenuRow(MEASUREITEMSTRUCT* mis) {
+    auto* r = (MenuRow*)mis->itemData;
+    if (!r) return;
+    if (r->sep) { mis->itemWidth = 0; mis->itemHeight = (UINT)S(9); return; }
+    float tw = TextWidth(r->text, MenuFont(*r));
+    float w = S(12) + (r->gutter ? S(26) : 0) + tw + S(r->sub ? 40 : 24);
+    w = std::max(w, S(r->header ? 0 : 160));
+    // Windows adds a check-mark's width to every owner-drawn row; take it back so our padding is the padding
+    mis->itemWidth = (UINT)std::max(1.f, w - (GetSystemMetrics(SM_CXMENUCHECK) - 1));
+    mis->itemHeight = (UINT)S(r->header ? 28 : 32);
+}
+static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
+    auto* r = (MenuRow*)dis->itemData;
+    if (!r) return;
+    RECT rc = dis->rcItem;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    gMenuSurf.Ensure(w, h);
+    {
+        Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gMenuSurf.bits);
+        Graphics g(&bm);
+        gTextSurf = &gMenuSurf;
+        Prep(g);
+        COLORREF bg = MenuBg();
+        g.Clear(Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
+        if (r->sep) {
+            SolidBrush line(gDark ? Color(255, 64, 64, 64) : Color(255, 224, 224, 224));
+            g.FillRectangle(&line, 0, h / 2, w, std::max(1, (int)S(1)));
+        } else {
+            bool hot = (dis->itemState & ODS_SELECTED) && !r->disabled;
+            if (hot) FillRound(g, gDark ? Color(255, 61, 61, 61) : Color(255, 234, 234, 234), RectF(S(4), S(2), w - S(8), h - S(4)), S(4));
+            Color fg = r->header ? Fg(150) : r->disabled ? Fg(100) : Fg(gDark ? 255 : 230);
+            float x = S(12);
+            if (r->gutter) {
+                if (r->checked) {   // a Fluent-style tick, centred in the gutter
+                    float cx = x + S(8), cy = h / 2.f;
+                    Pen pen(fg, S(1.4f));
+                    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+                    PointF pts[] = { { cx - S(5), cy + S(0.5f) }, { cx - S(1.5f), cy + S(4) }, { cx + S(5.5f), cy - S(4) } };
+                    g.DrawLines(&pen, pts, 3);
+                }
+                x += S(26);
+            }
+            float right = w - S(r->sub ? 32 : 12);
+            Txt(g, r->text, RectF(x, 0, right - x, (float)h), MenuFont(*r), fg);
+            if (r->sub) {   // our own chevron; the system's is clipped away below
+                float cx = w - S(18), cy = h / 2.f;
+                Pen pen(Fg(r->disabled ? 100 : 200), S(1.2f));
+                pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+                PointF pts[] = { { cx - S(2), cy - S(4) }, { cx + S(2), cy }, { cx - S(2), cy + S(4) } };
+                g.DrawLines(&pen, pts, 3);
+            }
+        }
+        g.Flush(FlushIntentionSync);
+        gTextSurf = nullptr;
+    }
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, gMenuSurf.dc, 0, 0, SRCCOPY);
+    // Windows paints a submenu arrow after we return; keep it off our row
+    ExcludeClipRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
+}
+
 static int RunMenu(HMENU m) {
     POINT pt; GetCursorPos(&pt);
+    gMenuBrush = CreateSolidBrush(MenuBg());
+    OwnerDrawMenu(m);
     gMenuOpen = true;
     KillTimer(gDock, T_HOVERPOP);
     Kick();
@@ -2212,6 +2315,10 @@ static int RunMenu(HMENU m) {
     SetForegroundWindow(gDock);
     int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, gDock, nullptr);
     PostMessageW(gDock, WM_NULL, 0, 0);
+    gMenuRows.clear();
+    gMenuSurf.Free();
+    DeleteObject(gMenuBrush);
+    gMenuBrush = nullptr;
     gMenuOpen = false;
     gLastInside = Now();
     if (prev && IsWindow(prev) && GetForegroundWindow() == gDock) SetForegroundWindow(prev);
@@ -2727,6 +2834,12 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MEASUREITEM:
+        if (((MEASUREITEMSTRUCT*)l)->CtlType == ODT_MENU) { MeasureMenuRow((MEASUREITEMSTRUCT*)l); return TRUE; }
+        break;
+    case WM_DRAWITEM:
+        if (((DRAWITEMSTRUCT*)l)->CtlType == ODT_MENU) { DrawMenuRow((DRAWITEMSTRUCT*)l); return TRUE; }
+        break;
     case WM_TIMER:
         switch (w) {
         case T_SHOW: {
