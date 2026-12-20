@@ -2241,17 +2241,17 @@ static void OwnerDrawMenu(HMENU m) {
     inf.hbrBack = gMenuBrush;
     SetMenuInfo(m, &inf);
 }
-static TFont* MenuFont(const MenuRow& r) { return r.header ? GetFont(1, S(12)) : GetFont(0, S(14)); }
+static TFont* MenuFont(const MenuRow& r) { return r.header ? GetFont(1, S(12.f)) : GetFont(0, S(15.f)); }
 static void MeasureMenuRow(MEASUREITEMSTRUCT* mis) {
     auto* r = (MenuRow*)mis->itemData;
     if (!r) return;
-    if (r->sep) { mis->itemWidth = 0; mis->itemHeight = (UINT)S(9); return; }
+    if (r->sep) { mis->itemWidth = 0; mis->itemHeight = (UINT)S(9.f); return; }
     float tw = TextWidth(r->text, MenuFont(*r));
-    float w = S(12) + (r->gutter ? S(26) : 0) + tw + S(r->sub ? 40 : 24);
-    w = std::max(w, S(r->header ? 0 : 160));
+    float w = S(16.f) + (r->gutter ? S(28.f) : 0.f) + tw + S(r->sub ? 44.f : 28.f);
+    w = std::max(w, S(r->header ? 0.f : 180.f));
     // Windows adds a check-mark's width to every owner-drawn row; take it back so our padding is the padding
-    mis->itemWidth = (UINT)std::max(1.f, w - (GetSystemMetrics(SM_CXMENUCHECK) - 1));
-    mis->itemHeight = (UINT)S(r->header ? 28 : 32);
+    mis->itemWidth = (UINT)std::max(1.f, w - (float)(GetSystemMetrics(SM_CXMENUCHECK) - 1));
+    mis->itemHeight = (UINT)S(r->header ? 32.f : 40.f);
 }
 static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
     auto* r = (MenuRow*)dis->itemData;
@@ -2272,23 +2272,23 @@ static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
             g.FillRectangle(&line, 0, h / 2, w, std::max(1, (int)S(1)));
         } else {
             bool hot = (dis->itemState & ODS_SELECTED) && !r->disabled;
-            if (hot) FillRound(g, gDark ? Color(255, 61, 61, 61) : Color(255, 234, 234, 234), RectF(S(4), S(2), w - S(8), h - S(4)), S(4));
+            if (hot) FillRound(g, gDark ? Color(255, 61, 61, 61) : Color(255, 234, 234, 234), RectF(S(4), S(2), (float)w - S(8), (float)h - S(4)), S(5));
             Color fg = r->header ? Fg(150) : r->disabled ? Fg(100) : Fg(gDark ? 255 : 230);
-            float x = S(12);
+            float x = S(16);
             if (r->gutter) {
                 if (r->checked) {   // a Fluent-style tick, centred in the gutter
-                    float cx = x + S(8), cy = h / 2.f;
+                    float cx = x + S(8.f), cy = h / 2.f;
                     Pen pen(fg, S(1.4f));
                     pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
                     PointF pts[] = { { cx - S(5), cy + S(0.5f) }, { cx - S(1.5f), cy + S(4) }, { cx + S(5.5f), cy - S(4) } };
                     g.DrawLines(&pen, pts, 3);
                 }
-                x += S(26);
+                x += S(28);
             }
-            float right = w - S(r->sub ? 32 : 12);
+            float right = (float)w - S(r->sub ? 36.f : 16.f);
             Txt(g, r->text, RectF(x, 0, right - x, (float)h), MenuFont(*r), fg);
             if (r->sub) {   // our own chevron; the system's is clipped away below
-                float cx = w - S(18), cy = h / 2.f;
+                float cx = (float)w - S(20.f), cy = h / 2.f;
                 Pen pen(Fg(r->disabled ? 100 : 200), S(1.2f));
                 pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
                 PointF pts[] = { { cx - S(2), cy - S(4) }, { cx + S(2), cy }, { cx - S(2), cy + S(4) } };
@@ -2301,6 +2301,20 @@ static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
     BitBlt(dis->hDC, rc.left, rc.top, w, h, gMenuSurf.dc, 0, 0, SRCCOPY);
     // Windows paints a submenu arrow after we return; keep it off our row
     ExcludeClipRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
+}
+
+// Windows 11 only rounds menus that aren't owner-drawn; round ours like the system's as each menu window is
+// created (before it shows). The hook lives only while a menu is open, on this thread.
+static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION) {
+        auto* c = (CWPRETSTRUCT*)l;
+        wchar_t cls[16];
+        if (c->message == WM_CREATE && GetClassNameW(c->hwnd, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"#32768")) {
+            DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
+            DwmSetWindowAttribute(c->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
 }
 
 static int RunMenu(HMENU m) {
@@ -2318,7 +2332,9 @@ static int RunMenu(HMENU m) {
     tp.rcExclude = gPanelScr;
     tp.rcExclude.left -= (LONG)S(12);
     pt.x = std::min(pt.x, tp.rcExclude.left);
+    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROCRET, MenuWndHook, nullptr, GetCurrentThreadId());
     int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
+    if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(gDock, WM_NULL, 0, 0);
     gMenuRows.clear();
     gMenuSurf.Free();
