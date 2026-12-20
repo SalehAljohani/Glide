@@ -2194,7 +2194,7 @@ static vector<wstring> RecentDocs(const wstring& aumid) {
 
 enum {
     C_OPEN = 1, C_NEW, C_ADMIN, C_PIN, C_UNPIN, C_UP, C_DOWN, C_LOCATION, C_CLOSE, C_EMPTYBIN, C_WINX, C_TASKMGR, C_SETTINGS,
-    C_DATETIME, C_SOUND, C_NETWORK, C_BLUETOOTH, C_SHOWFILE, C_TASKBARSET,
+    C_DATETIME, C_SOUND, C_NETWORK, C_BLUETOOTH, C_SHOWFILE, C_TASKBARSET, C_KILL,
     C_ZOOM = 40, C_PREVIEWS, C_HIDETB, C_AUTOSTART, C_THEME0, C_THEME1, C_THEME2, C_SIZE_S, C_SIZE_M, C_SIZE_L, C_EDIT, C_RELOAD, C_QUIT,
     C_RECENT_BASE = 100
 };
@@ -2277,12 +2277,80 @@ static void GlideMenu() {
     if (cmd) HandleSettings(cmd);
 }
 
+// ------------------------------------------------------------------ end task
+// "End task" force-ends an app at once, like Task Manager's End task: every process running the app's exe
+// (so apps hiding in the tray, e.g. Discord, are caught too), the processes behind its windows, and
+// everything those started. Only built when the menu opens; nothing runs in the background.
+struct KillTarget { DWORD pid; wstring path; };
+static bool NeverKill(const wstring& path) {
+    static const wchar_t* shell[] = { L"explorer.exe", L"ApplicationFrameHost.exe", L"dwm.exe", L"csrss.exe", L"winlogon.exe",
+        L"svchost.exe", L"lsass.exe", L"services.exe", L"smss.exe", L"wininit.exe", L"sihost.exe", L"ShellExperienceHost.exe",
+        L"StartMenuExperienceHost.exe", L"SearchHost.exe", L"TextInputHost.exe" };
+    const wchar_t* f = PathFindFileNameW(path.c_str());
+    for (auto n : shell) if (!_wcsicmp(f, n)) return true;
+    return false;
+}
+static vector<KillTarget> KillTargets(const Item& it) {
+    vector<KillTarget> out;
+    if (it.kind != KApp) return out;
+    std::set<DWORD> roots;
+    for (HWND h : it.wins) if (IsWindow(h)) { DWORD pid = GetWinInfo(h).pid; if (pid) roots.insert(pid); }
+    std::map<DWORD, DWORD> parent;
+    std::map<DWORD, wstring> name;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe = { sizeof pe };
+    if (Process32FirstW(s, &pe)) do { parent[pe.th32ProcessID] = pe.th32ParentProcessID; name[pe.th32ProcessID] = pe.szExeFile; } while (Process32NextW(s, &pe));
+    CloseHandle(s);
+    if (!it.exe.empty()) {
+        const wchar_t* f = PathFindFileNameW(it.exe.c_str());
+        for (auto& [pid, n] : name)
+            if (!_wcsicmp(n.c_str(), f) && SameAppExe(it.exe, ProcessPath(pid))) roots.insert(pid);
+    }
+    std::set<DWORD> all;
+    for (DWORD r : roots) {
+        if (r <= 4 || r == gSelfPid || !name.count(r)) continue;
+        wstring path = ProcessPath(r);
+        if (path.empty() || NeverKill(path)) continue;
+        all.insert(r);
+    }
+    // children (helpers, renderers) go with their app; repeat until no new ones turn up. A child with
+    // its own dock icon (a game started from Steam, a program started from a terminal) is a separate
+    // app: it and whatever it started are left alone.
+    std::set<DWORD> otherApps;
+    vector<HWND> tops;
+    EnumWindows(EnumTop, (LPARAM)&tops);
+    for (HWND h : tops)
+        if (std::find(it.wins.begin(), it.wins.end(), h) == it.wins.end()) { DWORD pid = GetWinInfo(h).pid; if (pid && !all.count(pid)) otherApps.insert(pid); }
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (auto& [pid, par] : parent)
+            if (!all.count(pid) && all.count(par) && !otherApps.count(pid) && pid != gSelfPid && pid > 4) { all.insert(pid); grew = true; }
+    }
+    for (DWORD pid : all) {
+        wstring path = ProcessPath(pid);
+        if (!path.empty() && !NeverKill(path)) out.push_back({ pid, path });
+    }
+    return out;
+}
+static void KillTask(const vector<KillTarget>& targets) {
+    for (auto& t : targets) {
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, t.pid);
+        if (!p) continue;   // e.g. an elevated app: Windows won't let a normal process end it
+        wchar_t b[MAX_PATH * 2]; DWORD n = ARRAYSIZE(b);
+        // the menu may have stayed open a while: only end it if the pid still runs the same exe
+        if (QueryFullProcessImageNameW(p, 0, b, &n) && EqI(t.path, b)) TerminateProcess(p, 1);
+        CloseHandle(p);
+    }
+}
+
 static void ContextMenu(int i) {
     ClosePopup();
     HMENU m = CreatePopupMenu();
     Item it;
     if (i >= 0 && i < (int)gItems.size()) it = gItems[i]; else it.kind = KSep;
     vector<wstring> recent;
+    vector<KillTarget> kill;
     bool fileLaunch = !it.launch.empty() && !StartsWithI(it.launch, kAppsFolder);
     switch (it.kind) {
     case KApp:
@@ -2304,6 +2372,11 @@ static void ContextMenu(int i) {
         if (!it.wins.empty()) {
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, C_CLOSE, it.wins.size() > 1 ? (L"Close all " + std::to_wstring(it.wins.size()) + L" windows").c_str() : L"Close window");
+        }
+        kill = KillTargets(it);
+        if (!kill.empty()) {
+            if (it.wins.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, C_KILL, L"End task");
         }
         break;
     case KFolder:
@@ -2356,6 +2429,7 @@ static void ContextMenu(int i) {
         break;
     }
     case C_CLOSE: for (HWND h : it.wins) if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0); break;
+    case C_KILL: KillTask(kill); break;
     case C_EMPTYBIN: SHEmptyRecycleBinW(gDock, nullptr, 0); RefreshTrash(); Repin(); break;   // Windows asks for confirmation
     case C_WINX: SendKeys({ VK_LWIN, 'X' }); break;
     case C_TASKMGR: SendKeys({ VK_CONTROL, VK_SHIFT, VK_ESCAPE }); break;
