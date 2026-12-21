@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
@@ -18,6 +19,7 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -33,6 +35,7 @@ namespace Gdiplus { using std::max; using std::min; }
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -374,7 +377,7 @@ static void Txt(Graphics& g, const wstring& s, const RectF& r, TFont* f, const C
     if (gTextRT->EndDraw() == D2DERR_RECREATE_TARGET) { SafeRelease(gTextBrush); SafeRelease(gTextRT); }
     l->Release();
 }
-static float TextWidth(Graphics&, const wstring& s, TFont* f) {
+static float TextWidth(const wstring& s, TFont* f) {
     IDWriteTextLayout* l = Layout(s, f, 100000.f, 1000.f);
     if (!l) return 0;
     DWRITE_TEXT_METRICS tm = {};
@@ -382,6 +385,7 @@ static float TextWidth(Graphics&, const wstring& s, TFont* f) {
     l->Release();
     return ceilf(tm.widthIncludingTrailingWhitespace);
 }
+static float TextWidth(Graphics&, const wstring& s, TFont* f) { return TextWidth(s, f); }
 
 // ------------------------------------------------------------------ vector icons (Fluent UI System Icons)
 static GraphicsPath* gIcoPaths[I_COUNT];
@@ -2202,16 +2206,174 @@ enum {
 static void UpdateMetrics();
 static void ReloadAll();
 
+// The menus are ordinary Win32 popup menus (keyboard, submenus and dismissal come for free) with owner-drawn
+// rows, sized and spaced like Windows 11's own shell menus (Win+X): 32 px rows, 14 px text, rounded hover.
+// Rows are only measured and painted while a menu is open; nothing is kept afterwards.
+struct MenuRow { wstring text; HMENU sub = nullptr; bool sep = false, header = false, checked = false, disabled = false, gutter = false; };
+static std::deque<MenuRow> gMenuRows;
+static Surface gMenuSurf;
+static HBRUSH gMenuBrush;
+static COLORREF MenuBg() { return gDark ? RGB(44, 44, 44) : RGB(249, 249, 249); }
+static void OwnerDrawMenu(HMENU m) {
+    int n = GetMenuItemCount(m);
+    bool gutter = false;
+    for (int k = 0; k < n; k++) if (GetMenuState(m, k, MF_BYPOSITION) & MF_CHECKED) gutter = true;
+    for (int k = 0; k < n; k++) {
+        wchar_t buf[512] = {};
+        MENUITEMINFOW mi = { sizeof mi };
+        mi.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_ID | MIIM_STRING;
+        mi.dwTypeData = buf; mi.cch = ARRAYSIZE(buf) - 1;
+        if (!GetMenuItemInfoW(m, k, TRUE, &mi)) continue;
+        MenuRow& r = gMenuRows.emplace_back();
+        r.text = buf; r.sub = mi.hSubMenu; r.gutter = gutter;
+        r.sep = (mi.fType & MFT_SEPARATOR) != 0;
+        r.checked = (mi.fState & MFS_CHECKED) != 0;
+        r.disabled = (mi.fState & MFS_DISABLED) != 0;
+        r.header = r.disabled && !mi.wID && !mi.hSubMenu && !r.sep;   // greyed, command-less rows are section titles
+        MENUITEMINFOW od = { sizeof od };
+        od.fMask = MIIM_FTYPE | MIIM_DATA;
+        od.fType = (mi.fType & ~MFT_STRING) | MFT_OWNERDRAW;
+        od.dwItemData = (ULONG_PTR)&r;
+        SetMenuItemInfoW(m, k, TRUE, &od);
+        if (r.sub) OwnerDrawMenu(r.sub);
+    }
+    // the frame around the rows (its top and bottom padding) in the same colour as the rows
+    MENUINFO inf = { sizeof inf };
+    inf.fMask = MIM_BACKGROUND;
+    inf.hbrBack = gMenuBrush;
+    SetMenuInfo(m, &inf);
+}
+static TFont* MenuFont(const MenuRow& r) { return r.header ? GetFont(1, S(12.f)) : GetFont(0, S(15.f)); }
+static void MeasureMenuRow(MEASUREITEMSTRUCT* mis) {
+    auto* r = (MenuRow*)mis->itemData;
+    if (!r) return;
+    if (r->sep) { mis->itemWidth = 0; mis->itemHeight = (UINT)S(9.f); return; }
+    float tw = TextWidth(r->text, MenuFont(*r));
+    float w = S(16.f) + (r->gutter ? S(28.f) : 0.f) + tw + S(r->sub ? 44.f : 28.f);
+    w = std::max(w, S(r->header ? 0.f : 180.f));
+    // Windows adds a check-mark's width to every owner-drawn row; take it back so our padding is the padding
+    mis->itemWidth = (UINT)std::max(1.f, w - (float)(GetSystemMetrics(SM_CXMENUCHECK) - 1));
+    mis->itemHeight = (UINT)S(r->header ? 32.f : 40.f);
+}
+static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
+    auto* r = (MenuRow*)dis->itemData;
+    if (!r) return;
+    RECT rc = dis->rcItem;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    gMenuSurf.Ensure(w, h);
+    {
+        Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gMenuSurf.bits);
+        Graphics g(&bm);
+        gTextSurf = &gMenuSurf;
+        Prep(g);
+        COLORREF bg = MenuBg();
+        g.Clear(Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
+        if (r->sep) {
+            SolidBrush line(gDark ? Color(255, 64, 64, 64) : Color(255, 224, 224, 224));
+            g.FillRectangle(&line, 0, h / 2, w, std::max(1, (int)S(1)));
+        } else {
+            bool hot = (dis->itemState & ODS_SELECTED) && !r->disabled;
+            if (hot) FillRound(g, gDark ? Color(255, 61, 61, 61) : Color(255, 234, 234, 234), RectF(S(4), S(2), (float)w - S(8), (float)h - S(4)), S(5));
+            Color fg = r->header ? Fg(150) : r->disabled ? Fg(100) : Fg(gDark ? 255 : 230);
+            float x = S(16);
+            if (r->gutter) {
+                if (r->checked) {   // a Fluent-style tick, centred in the gutter
+                    float cx = x + S(8.f), cy = h / 2.f;
+                    Pen pen(fg, S(1.4f));
+                    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+                    PointF pts[] = { { cx - S(5), cy + S(0.5f) }, { cx - S(1.5f), cy + S(4) }, { cx + S(5.5f), cy - S(4) } };
+                    g.DrawLines(&pen, pts, 3);
+                }
+                x += S(28);
+            }
+            float right = (float)w - S(r->sub ? 36.f : 16.f);
+            Txt(g, r->text, RectF(x, 0, right - x, (float)h), MenuFont(*r), fg);
+            if (r->sub) {   // our own chevron; the system's is clipped away below
+                float cx = (float)w - S(20.f), cy = h / 2.f;
+                Pen pen(Fg(r->disabled ? 100 : 200), S(1.2f));
+                pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+                PointF pts[] = { { cx - S(2), cy - S(4) }, { cx + S(2), cy }, { cx - S(2), cy + S(4) } };
+                g.DrawLines(&pen, pts, 3);
+            }
+        }
+        g.Flush(FlushIntentionSync);
+        gTextSurf = nullptr;
+    }
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, gMenuSurf.dc, 0, 0, SRCCOPY);
+    // Windows paints a submenu arrow after we return; keep it off our row
+    ExcludeClipRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
+}
+
+// An owner-drawn menu window draws a 1 px light grey classic frame around the rows; paint it in the rows'
+// colour instead (on screen and in the WM_PRINT copy Windows uses for the fade-in). DWM adds its own subtle rim.
+static void PaintMenuFrame(HWND h, HDC dc) {
+    if (!gMenuBrush) return;
+    RECT wr, cr;
+    GetWindowRect(h, &wr);
+    GetClientRect(h, &cr);
+    MapWindowPoints(h, nullptr, (POINT*)&cr, 2);
+    OffsetRect(&cr, -wr.left, -wr.top);
+    OffsetRect(&wr, -wr.left, -wr.top);
+    int saved = SaveDC(dc);
+    ExcludeClipRect(dc, cr.left, cr.top, cr.right, cr.bottom);
+    FillRect(dc, &wr, gMenuBrush);
+    RestoreDC(dc, saved);
+}
+static LRESULT CALLBACK MenuWndSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    switch (m) {
+    case WM_CREATE: {   // Windows 11 only rounds menus that aren't owner-drawn; round ours like the system's
+        DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
+        DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
+        break;
+    }
+    case WM_NCPAINT: {
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        if (HDC dc = GetWindowDC(h)) { PaintMenuFrame(h, dc); ReleaseDC(h, dc); }
+        return r;
+    }
+    case WM_PRINT: {
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        if (l & PRF_NONCLIENT) PaintMenuFrame(h, (HDC)w);
+        return r;
+    }
+    case WM_NCDESTROY: RemoveWindowSubclass(h, MenuWndSub, id); break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
+// Subclass each menu window as it is created, before it shows. A CBT hook, because Windows doesn't pass a menu
+// window's WM_CREATE to call-window hooks. It lives only while a menu is open, on this thread.
+static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
+    wchar_t cls[16];
+    if (code == HCBT_CREATEWND && GetClassNameW((HWND)w, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"#32768"))
+        SetWindowSubclass((HWND)w, MenuWndSub, 1, 0);
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
 static int RunMenu(HMENU m) {
     POINT pt; GetCursorPos(&pt);
+    gMenuBrush = CreateSolidBrush(MenuBg());
+    OwnerDrawMenu(m);
     gMenuOpen = true;
     KillTimer(gDock, T_HOVERPOP);
     Kick();
     RenderDock();
     HWND prev = GetForegroundWindow();
     SetForegroundWindow(gDock);
-    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, gDock, nullptr);
+    // open clear of the dock with the same gap as its popups, never under it; Windows flips it to stay on screen
+    TPMPARAMS tp = { sizeof tp };
+    tp.rcExclude = gPanelScr;
+    tp.rcExclude.left -= (LONG)S(12);
+    pt.x = std::min(pt.x, tp.rcExclude.left);
+    HHOOK hook = SetWindowsHookExW(WH_CBT, MenuWndHook, nullptr, GetCurrentThreadId());
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
+    if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(gDock, WM_NULL, 0, 0);
+    gMenuRows.clear();
+    gMenuSurf.Free();
+    DeleteObject(gMenuBrush);
+    gMenuBrush = nullptr;
     gMenuOpen = false;
     gLastInside = Now();
     if (prev && IsWindow(prev) && GetForegroundWindow() == gDock) SetForegroundWindow(prev);
@@ -2727,6 +2889,12 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MEASUREITEM:
+        if (((MEASUREITEMSTRUCT*)l)->CtlType == ODT_MENU) { MeasureMenuRow((MEASUREITEMSTRUCT*)l); return TRUE; }
+        break;
+    case WM_DRAWITEM:
+        if (((DRAWITEMSTRUCT*)l)->CtlType == ODT_MENU) { DrawMenuRow((DRAWITEMSTRUCT*)l); return TRUE; }
+        break;
     case WM_TIMER:
         switch (w) {
         case T_SHOW: {
