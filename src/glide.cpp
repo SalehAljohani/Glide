@@ -198,8 +198,6 @@ static Color TileColor() { return gDark ? Color(26, 255, 255, 255) : Color(18, 0
 static Color HoverColor() { return gDark ? Color(30, 255, 255, 255) : Color(22, 0, 0, 0); }
 static Color AccentText() { return gDark ? gAccent : Color(255, (BYTE)(gAccent.GetR() * 3 / 4), (BYTE)(gAccent.GetG() * 3 / 4), (BYTE)(gAccent.GetB() * 3 / 4)); }
 
-static DWORD GlassTint() { return gDark ? 0x8C1E1A1Au : 0xA8F4F2F2u; }   // AABBGGRR, the acrylic's tint
-
 struct ACCENTPOLICY { int state, flags; DWORD color; int anim; };
 struct WINCOMPATTR { int attr; void* data; SIZE_T size; };
 static void StyleGlass(HWND h) {
@@ -212,35 +210,14 @@ static void StyleGlass(HWND h) {
     DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &bc, sizeof bc);
     if (swca) {
         // ACCENT_ENABLE_ACRYLICBLURBEHIND: the only blur that still works for never-activated popups
-        ACCENTPOLICY ap = { 4, 2, GlassTint(), 0 };
+        ACCENTPOLICY ap = { 4, 2, gDark ? 0x8C1E1A1Au : 0xA8F4F2F2u, 0 };
         WINCOMPATTR d = { 19, &ap, sizeof ap };
         swca(h, &d);
     }
 }
-// A window region is aliased: every pixel is either glass or not. CreateRoundRectRgn also makes the right and
-// bottom corners differ from the left and top ones, so its stair-steps stuck out past the drawn rim. Instead the
-// region holds only pixels fully inside the rounded rect (same on all four corners), and PaintGlassFringe draws
-// the partly covered pixels along each corner in the glass tint, antialiased, on the layer above.
-static float GlassRadius(int w, int ht, float radius) { return std::max(0.f, std::min(radius, std::min(w, ht) / 2.f)); }
-static int GlassInset(int y, int ht, float r) {   // glass pixels in row y start this far in from each side
-    int yy = std::min(y, ht - 1 - y);              // rows counted from the nearer edge
-    if (r <= 0 || yy >= r) return 0;
-    float dy = r - yy;                              // the pixel's outer corner is the one farthest from the arc centre
-    return std::max(0, (int)ceilf(r - sqrtf(std::max(0.f, r * r - dy * dy)) - 0.2f));
-}
 static void ShapeGlass(HWND h, int w, int ht, float radius) {
-    float r = GlassRadius(w, ht, radius);
-    vector<RECT> rows;
-    for (int y = 0; y < ht; y++) {
-        int in = GlassInset(y, ht, r);
-        if (!rows.empty() && rows.back().left == in && rows.back().bottom == y) rows.back().bottom = y + 1;
-        else rows.push_back({ in, y, w - in, y + 1 });
-    }
-    vector<BYTE> buf(sizeof(RGNDATAHEADER) + rows.size() * sizeof(RECT));
-    RGNDATA* rd = (RGNDATA*)buf.data();
-    rd->rdh = { sizeof(RGNDATAHEADER), RDH_RECTANGLES, (DWORD)rows.size(), (DWORD)(rows.size() * sizeof(RECT)), { 0, 0, w, ht } };
-    memcpy(rd->Buffer, rows.data(), rows.size() * sizeof(RECT));
-    SetWindowRgn(h, ExtCreateRegion(nullptr, (DWORD)buf.size(), rd), TRUE);
+    int d = (int)lroundf(radius * 2);
+    SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, ht + 1, d, d), TRUE);
 }
 
 // ------------------------------------------------------------------ drawing helpers
@@ -273,35 +250,6 @@ struct Surface {
         UpdateLayeredWindow(hw, nullptr, &dst, &sz, dc, &src, 0, &bf, ULW_ALPHA);
     }
 };
-
-// Fill the corner pixels that ShapeGlass leaves out of the glass region with the glass tint, weighted by how much
-// of each pixel the rounded rect covers, so the corners come out smooth. Call on a cleared surface before drawing.
-static void PaintGlassFringe(Surface& s, int ox, int oy, int w, int ht, float radius) {
-    float r = GlassRadius(w, ht, radius);
-    if (r <= 0 || !s.bits) return;
-    DWORD t = GlassTint();
-    float ta = (t >> 24) / 255.f;
-    BYTE cr = t & 0xFF, cg = (t >> 8) & 0xFF, cb = (t >> 16) & 0xFF;
-    auto inside = [&](float x, float y) {
-        float cx = std::clamp(x, r, w - r), cy = std::clamp(y, r, ht - r);
-        return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
-    };
-    for (int y = 0; y < ht; y++) {
-        int in = GlassInset(y, ht, r);
-        if (!in) continue;
-        int sy = oy + y;
-        if (sy < 0 || sy >= s.h) continue;
-        for (int k = 0; k < in; k++) for (int x : { k, w - 1 - k }) {
-            int n = 0;   // 4x4 samples per pixel
-            for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) n += inside(x + (i + 0.5f) / 4, y + (j + 0.5f) / 4);
-            int sx = ox + x;
-            if (!n || sx < 0 || sx >= s.w) continue;
-            float a = ta * n / 16;
-            BYTE* p = s.bits + ((size_t)sy * s.w + sx) * 4;   // premultiplied BGRA
-            p[0] = (BYTE)lroundf(cb * a); p[1] = (BYTE)lroundf(cg * a); p[2] = (BYTE)lroundf(cr * a); p[3] = (BYTE)lroundf(255 * a);
-        }
-    }
-}
 
 static void Prep(Graphics& g) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -1288,11 +1236,10 @@ static void RenderDock() {
     if (gItems.empty()) return;
     gDockSurf.Ensure(gLayerW, gLayerH);
     {
-        memset(gDockSurf.bits, 0, (size_t)gLayerW * gLayerH * 4);
-        PaintGlassFringe(gDockSurf, (int)PanelX(), (int)gOver, (int)gPanelW, (int)gPanelH, PanelRadius());
         Bitmap bm(gLayerW, gLayerH, gLayerW * 4, PixelFormat32bppPARGB, gDockSurf.bits);
         Graphics g(&bm);
         gTextSurf = &gDockSurf;
+        g.Clear(Color(0, 0, 0, 0));
         Prep(g);
         float px = PanelX(), py = gOver;
         // nearly invisible fill so the panel and the gap to the screen edge receive the mouse
@@ -1586,11 +1533,10 @@ static void RenderPopup() {
     int w = (int)gPopW, h = (int)gPopH;
     gPopSurf.Ensure(w, h);
     {
-        memset(gPopSurf.bits, 0, (size_t)w * h * 4);
-        PaintGlassFringe(gPopSurf, 0, 0, w, h, S(12));
         Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gPopSurf.bits);
         Graphics g(&bm);
         gTextSurf = &gPopSurf;
+        g.Clear(Color(0, 0, 0, 0));
         Prep(g);
         SolidBrush hit(Color(1, 0, 0, 0));
         g.FillRectangle(&hit, 0, 0, w, h);
