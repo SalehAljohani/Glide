@@ -2322,6 +2322,11 @@ static void PaintMenuFrame(HWND h, HDC dc) {
 }
 static LRESULT CALLBACK MenuWndSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     switch (m) {
+    case WM_CREATE: {   // Windows 11 only rounds menus that aren't owner-drawn; round ours like the system's
+        DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
+        DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
+        break;
+    }
     case WM_NCPAINT: {
         LRESULT r = DefSubclassProc(h, m, w, l);
         if (HDC dc = GetWindowDC(h)) { PaintMenuFrame(h, dc); ReleaseDC(h, dc); }
@@ -2337,18 +2342,12 @@ static LRESULT CALLBACK MenuWndSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR 
     return DefSubclassProc(h, m, w, l);
 }
 
-// Windows 11 only rounds menus that aren't owner-drawn; round ours like the system's as each menu window is
-// created (before it shows). The hook lives only while a menu is open, on this thread.
+// Subclass each menu window as it is created, before it shows. A CBT hook, because Windows doesn't pass a menu
+// window's WM_CREATE to call-window hooks. It lives only while a menu is open, on this thread.
 static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
-    if (code == HC_ACTION) {
-        auto* c = (CWPRETSTRUCT*)l;
-        wchar_t cls[16];
-        if (c->message == WM_CREATE && GetClassNameW(c->hwnd, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"#32768")) {
-            DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
-            DwmSetWindowAttribute(c->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
-            SetWindowSubclass(c->hwnd, MenuWndSub, 1, 0);
-        }
-    }
+    wchar_t cls[16];
+    if (code == HCBT_CREATEWND && GetClassNameW((HWND)w, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"#32768"))
+        SetWindowSubclass((HWND)w, MenuWndSub, 1, 0);
     return CallNextHookEx(nullptr, code, w, l);
 }
 
@@ -2367,7 +2366,7 @@ static int RunMenu(HMENU m) {
     tp.rcExclude = gPanelScr;
     tp.rcExclude.left -= (LONG)S(12);
     pt.x = std::min(pt.x, tp.rcExclude.left);
-    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROCRET, MenuWndHook, nullptr, GetCurrentThreadId());
+    HHOOK hook = SetWindowsHookExW(WH_CBT, MenuWndHook, nullptr, GetCurrentThreadId());
     int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
     if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(gDock, WM_NULL, 0, 0);
