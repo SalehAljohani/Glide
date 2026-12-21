@@ -203,8 +203,10 @@ struct WINCOMPATTR { int attr; void* data; SIZE_T size; };
 static void StyleGlass(HWND h) {
     typedef BOOL(WINAPI * SWCA)(HWND, WINCOMPATTR*);
     static SWCA swca = (SWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
-    // our own rounded shape (any radius) instead of DWM's fixed 8px corners; we draw the rim ourselves
-    DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_DONOTROUND;
+    // Let DWM round the glass: the acrylic accent blur ignores a window region and fills the whole rectangle, so
+    // square corners of blur poked out past our drawn rim. DWM's corners are antialiased and clip the blur, but
+    // their radius is fixed (GlassRadius), so the rim we draw on the layer above uses that same radius.
+    DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
     DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
     COLORREF bc = DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &bc, sizeof bc);
@@ -215,10 +217,7 @@ static void StyleGlass(HWND h) {
         swca(h, &d);
     }
 }
-static void ShapeGlass(HWND h, int w, int ht, float radius) {
-    int d = (int)lroundf(radius * 2);
-    SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, ht + 1, d, d), TRUE);
-}
+static float GlassRadius() { return S(8); }   // DWMWCP_ROUND: 8 px at 100% scale, scaled with the window's DPI
 
 // ------------------------------------------------------------------ drawing helpers
 struct Surface {
@@ -956,7 +955,7 @@ static RECT gPanelScr;   // panel rect on screen when fully shown
 static int gLayerW, gLayerH;
 static int BasePx() { return (int)gIcon; }
 static int ZoomPx() { return (int)lroundf(gIcon * gCfg.hoverZoom / 100.f); }
-static float PanelRadius() { return R(gIcon * 0.36f); }
+static float PanelRadius() { return GlassRadius(); }
 
 static void Layout() {
     float icon = R(S((float)gCfg.iconSize));
@@ -1262,13 +1261,8 @@ static void RenderDock() {
     gDockSurf.Present(gDock, gMon.right - gLayerW + SlideDx(), gPanelScr.top - (int)gOver);
 }
 
-static SIZE gGlassSize;
 static void PlaceDock() {
     int dx = SlideDx();
-    if (gGlassSize.cx != (int)gPanelW || gGlassSize.cy != (int)gPanelH) {
-        ShapeGlass(gDockGlass, (int)gPanelW, (int)gPanelH, PanelRadius());
-        gGlassSize = { (int)gPanelW, (int)gPanelH };
-    }
     HDWP d = BeginDeferWindowPos(2);
     d = DeferWindowPos(d, gDock, HWND_TOPMOST, gMon.right - gLayerW + dx, gPanelScr.top - (int)gOver, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
     d = DeferWindowPos(d, gDockGlass, gDock, gPanelScr.left + dx, gPanelScr.top, (int)gPanelW, (int)gPanelH, SWP_NOACTIVATE);
@@ -1541,7 +1535,7 @@ static void RenderPopup() {
         SolidBrush hit(Color(1, 0, 0, 0));
         g.FillRectangle(&hit, 0, 0, w, h);
         RectF rim(0.5f, 0.5f, w - 1.f, h - 1.f);
-        GraphicsPath rp; AddRound(rp, rim, S(12));
+        GraphicsPath rp; AddRound(rp, rim, GlassRadius() - 0.5f);
         Pen rimPen(gDark ? Color(60, 255, 255, 255) : Color(40, 0, 0, 0), S(1));
         g.DrawPath(&rimPen, &rp);
         if (gPopKind == 3) PaintControl(&g);
@@ -1591,7 +1585,6 @@ static void RenderPopup() {
     gPopSurf.Present(gPop, gPopRect.left, gPopRect.top);
 }
 
-static SIZE gPopGlassSize;
 static void ShowPopupAt(int itemIndex) {
     const Item& it = gItems[itemIndex];
     int w = (int)gPopW, h = (int)gPopH;
@@ -1600,7 +1593,6 @@ static void ShowPopupAt(int itemIndex) {
     int y = std::clamp((int)lroundf(cy - h / 2.f), (int)(gMon.top + S(8)), std::max((int)(gMon.top + S(8)), (int)(gMon.bottom - S(8)) - h));
     gPopRect = { x, y, x + w, y + h };
     RenderPopup();
-    if (gPopGlassSize.cx != w || gPopGlassSize.cy != h) { ShapeGlass(gPopGlass, w, h, S(12)); gPopGlassSize = { w, h }; }
     HDWP d = BeginDeferWindowPos(2);
     d = DeferWindowPos(d, gPop, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     d = DeferWindowPos(d, gPopGlass, gPop, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -2761,7 +2753,6 @@ static void ReloadAll() {
     gMeta.clear();
     gPinCache.clear();
     ClearFonts();
-    gGlassSize = gPopGlassSize = {};
     RefreshTrash();
     RebuildModel();
     RecomputeHover();
