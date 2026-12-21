@@ -1100,7 +1100,8 @@ static void DrawClock(Graphics& g, float px, float cy) {
     wchar_t t[32] = {}, d[32] = {};
     TFont* ft = GetFont(1, S(12.5f));
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 32);
-    if (TextWidth(g, t, ft) > gPanelW - S(4)) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
+    // AM/PM only when it leaves at least 8 px on each side; otherwise the time crowds the panel edges
+    if (TextWidth(g, t, ft) > gPanelW - S(16)) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d", d, 32, nullptr);
     Txt(g, t, RectF(px, cy - S(15), gPanelW, S(16)), ft, Fg(), StringAlignmentCenter, StringAlignmentCenter);
     Txt(g, d, RectF(px, cy + S(1), gPanelW, S(14)), GetFont(0, S(10.5f)), Fg(165), StringAlignmentCenter, StringAlignmentCenter);
