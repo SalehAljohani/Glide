@@ -961,10 +961,10 @@ static void Layout() {
     float icon = R(S((float)gCfg.iconSize));
     for (int pass = 0; pass < 2; pass++) {
         gIcon = icon;
-        // roomy rather than clustered: the panel is ~1.2x the old width (44 px icons: 62 -> 74 px) so the clock has
+        // a little roomier than before: the panel is ~1.1x the old width (44 px icons: 62 -> 68 px) so the clock has
         // breathing room, and icons sit further apart
-        gGap = R(icon * 0.3f);
-        gPad = R(icon * 0.34f);
+        gGap = R(icon * 0.24f);
+        gPad = R(icon * 0.27f);
         float ctlH = R(icon * 0.8f), y = gPad;
         for (size_t i = 0; i < gItems.size(); i++) {
             Item& it = gItems[i];
