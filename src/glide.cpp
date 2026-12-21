@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
@@ -34,6 +35,7 @@ namespace Gdiplus { using std::max; using std::min; }
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -2303,6 +2305,38 @@ static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
     ExcludeClipRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
 }
 
+// An owner-drawn menu window draws a 1 px light grey classic frame around the rows; paint it in the rows'
+// colour instead (on screen and in the WM_PRINT copy Windows uses for the fade-in). DWM adds its own subtle rim.
+static void PaintMenuFrame(HWND h, HDC dc) {
+    if (!gMenuBrush) return;
+    RECT wr, cr;
+    GetWindowRect(h, &wr);
+    GetClientRect(h, &cr);
+    MapWindowPoints(h, nullptr, (POINT*)&cr, 2);
+    OffsetRect(&cr, -wr.left, -wr.top);
+    OffsetRect(&wr, -wr.left, -wr.top);
+    int saved = SaveDC(dc);
+    ExcludeClipRect(dc, cr.left, cr.top, cr.right, cr.bottom);
+    FillRect(dc, &wr, gMenuBrush);
+    RestoreDC(dc, saved);
+}
+static LRESULT CALLBACK MenuWndSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    switch (m) {
+    case WM_NCPAINT: {
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        if (HDC dc = GetWindowDC(h)) { PaintMenuFrame(h, dc); ReleaseDC(h, dc); }
+        return r;
+    }
+    case WM_PRINT: {
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        if (l & PRF_NONCLIENT) PaintMenuFrame(h, (HDC)w);
+        return r;
+    }
+    case WM_NCDESTROY: RemoveWindowSubclass(h, MenuWndSub, id); break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 // Windows 11 only rounds menus that aren't owner-drawn; round ours like the system's as each menu window is
 // created (before it shows). The hook lives only while a menu is open, on this thread.
 static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
@@ -2312,6 +2346,7 @@ static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
         if (c->message == WM_CREATE && GetClassNameW(c->hwnd, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"#32768")) {
             DWM_WINDOW_CORNER_PREFERENCE cp = DWMWCP_ROUND;
             DwmSetWindowAttribute(c->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cp, sizeof cp);
+            SetWindowSubclass(c->hwnd, MenuWndSub, 1, 0);
         }
     }
     return CallNextHookEx(nullptr, code, w, l);
