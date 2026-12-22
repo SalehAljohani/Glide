@@ -8,6 +8,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class M {
+  [StructLayout(LayoutKind.Sequential)] public struct PT { public int x, y; }
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(PT p);
+  public static uint PidAt(int x, int y) { PT p; p.x = x; p.y = y; uint id; GetWindowThreadProcessId(WindowFromPoint(p), out id); return id; }
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string n);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -30,6 +33,7 @@ public static class M {
 New-Item -ItemType Directory -Force $Out | Out-Null
 $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $glide = [uint32](Get-Process Glide -ErrorAction Stop).Id
+$outPid = [M]::PidAt($OutX, $OutY)
 $flyouts = 'StartMenuExperienceHost', 'SearchHost', 'ShellExperienceHost', 'ShellHost'
 
 function Stats($label) {
@@ -54,6 +58,9 @@ function Keys([int[]]$vk) {
 }
 function Click($px, $py, [switch]$Right) {
     [void][M]::SetCursorPos($px, $py); Start-Sleep -Milliseconds 250
+    # never click somebody else's window: right-clicks must hit the dock, left-clicks the window that was at -OutX,-OutY
+    $at = [M]::PidAt($px, $py)
+    if ($at -ne $(if ($Right) { $glide } else { $outPid })) { $script:missed = (Get-Process -Id $at -ErrorAction SilentlyContinue).ProcessName; return }
     $d = if ($Right) { 8 } else { 2 }
     [M]::mouse_event($d, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 30; [M]::mouse_event($d * 2, 0, 0, 0, [IntPtr]::Zero)
 }
@@ -68,7 +75,9 @@ $fails = 0
 $open = [ordered]@{ 'plain' = $null; 'start' = @(0x5B); 'notifications' = @(0x5B, 0x4E); 'quick settings' = @(0x5B, 0x41) }
 $close = [ordered]@{ 'click' = $null; 'win' = @(0x5B); 'alt+tab' = @(0x12, 0x09) }
 foreach ($o in $open.Keys) { foreach ($c in $close.Keys) {
-    if ($open[$o]) { Keys $open[$o] } else { [void][M]::SetCursorPos($scr.Right - 1, $Y) }   # screen edge: the dock comes out
+    $missed = $null
+    if ($open[$o]) { Keys $open[$o]; Start-Sleep -Milliseconds 700 }
+    [void][M]::SetCursorPos($scr.Right - 1, $Y)   # screen edge: the dock comes out
     Start-Sleep -Milliseconds 1000
     $before = Fg
     Click $X $Y -Right
@@ -80,7 +89,7 @@ foreach ($o in $open.Keys) { foreach ($c in $close.Keys) {
     $down = Wait-Menu $false 1500
     $ok = $up -ge 0 -and $stays -and $fg -notin $flyouts -and $down -ge 0
     if (-not $ok) { $fails++ }
-    '{0,-14} -> {1,-8} {2} | before: {3} | menu up {4} ms, stays {5}, foreground {6} | closed {7} ms' -f $o, $c, $(if ($ok) { 'ok  ' } else { 'FAIL' }), $before, $up, $stays, $fg, $down
+    '{0,-14} -> {1,-8} {2} | before: {3} | menu up {4} ms, stays {5}, foreground {6} | closed {7} ms{8}' -f $o, $c, $(if ($ok) { 'ok  ' } else { 'FAIL' }), $before, $up, $stays, $fg, $down, $(if ($missed) { " | click skipped, $missed was there" })
     # tidy up: close whatever is still open, then let the dock hide
     Start-Sleep -Milliseconds 500
     if ((Fg) -in $flyouts) { Keys @(0x1B); Start-Sleep -Milliseconds 400 }
