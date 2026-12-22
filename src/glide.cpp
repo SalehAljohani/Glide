@@ -2346,6 +2346,32 @@ static LRESULT CALLBACK MenuWndHook(int code, WPARAM w, LPARAM l) {
     return CallNextHookEx(nullptr, code, w, l);
 }
 
+// Windows closes a popup menu on an outside click, Alt+Tab or the Win key only if its owner is the foreground
+// window. An open Start, Search or notification centre can refuse that to the dock and is drawn above every
+// normal topmost window, so the menu would open behind it and never close. Close the flyout first.
+// Returns the window to hand the focus back to afterwards.
+static HWND MenuTakeFocus() {
+    if (ShellFlyoutFocused()) {
+        SendKeys({ VK_ESCAPE });
+        for (int k = 0; k < 40 && (!GetForegroundWindow() || ShellFlyoutFocused()); k++) Sleep(10);
+    }
+    HWND prev = ShellFlyoutFocused() ? nullptr : GetForegroundWindow();
+    SetForegroundWindow(gDock);
+    return prev;
+}
+// Safety nets for a menu whose owner isn't, or is no longer, the foreground window. Both live only while a menu is open.
+static void CALLBACK MenuFgEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    HWND fg = GetForegroundWindow();   // events arrive late: ask where the focus is now
+    if (fg && fg != gDock) EndMenu();
+}
+static LRESULT CALLBACK MenuMouseHook(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && (w == WM_LBUTTONDOWN || w == WM_RBUTTONDOWN || w == WM_MBUTTONDOWN)) {
+        HWND at = WindowFromPoint(((MSLLHOOKSTRUCT*)l)->pt);
+        if (!at || GetWindowThreadProcessId(at, nullptr) != GetCurrentThreadId()) EndMenu();
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
 static int RunMenu(HMENU m) {
     POINT pt; GetCursorPos(&pt);
     gMenuBrush = CreateSolidBrush(MenuBg());
@@ -2354,15 +2380,18 @@ static int RunMenu(HMENU m) {
     KillTimer(gDock, T_HOVERPOP);
     Kick();
     RenderDock();
-    HWND prev = GetForegroundWindow();
-    SetForegroundWindow(gDock);
+    HWND prev = MenuTakeFocus();
     // open clear of the dock with the same gap as its popups, never under it; Windows flips it to stay on screen
     TPMPARAMS tp = { sizeof tp };
     tp.rcExclude = gPanelScr;
     tp.rcExclude.left -= (LONG)S(12);
     pt.x = std::min(pt.x, tp.rcExclude.left);
     HHOOK hook = SetWindowsHookExW(WH_CBT, MenuWndHook, nullptr, GetCurrentThreadId());
+    HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, MenuFgEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HHOOK mouse = GetForegroundWindow() == gDock ? nullptr : SetWindowsHookExW(WH_MOUSE_LL, MenuMouseHook, gInst, 0);
     int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
+    if (mouse) UnhookWindowsHookEx(mouse);
+    if (fgHook) UnhookWinEvent(fgHook);
     if (hook) UnhookWindowsHookEx(hook);
     PostMessageW(gDock, WM_NULL, 0, 0);
     gMenuRows.clear();

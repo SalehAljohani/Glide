@@ -27,6 +27,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 | `tools/rebuild-and-restart.ps1` | dev loop: quit, rebuild, start |
 | `tools/test-notch.ps1` | checks the attention notch pulses then disappears, and idle CPU/RAM |
 | `tools/test-start-close.ps1` | times how long closing Start takes to settle (Windows vs the dock), and idle CPU/RAM |
+| `tools/test-menu-dismiss.ps1` | checks the right-click menu opens clear of Start and always closes, and idle CPU/RAM |
 
 ## Build and test
 
