@@ -45,6 +45,16 @@ jobs:
         shell: powershell
         run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
 
+      - name: Test that clicked apps open in front
+        shell: powershell
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe
+
+      - name: The same on the base, for comparison
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: powershell
+        run: .\tools\test-launch.ps1 -Exe ..\base\Glide.exe
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
