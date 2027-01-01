@@ -59,3 +59,29 @@ jobs:
             Glide.exe
             GlideGuard.exe
           retention-days: 7
+
+  # Start and Quick Settings look and sit like Windows 11's only on this newer server version
+  flyouts:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      - name: Test Start and Quick Settings beside the dock
+        shell: powershell
+        run: .\tools\test-flyouts.ps1 -Exe .\Glide.exe -Out flyouts
+
+      - name: TEMPORARY pictures in the log
+        if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem flyouts\*.png | ForEach-Object {
+            $b = [System.Drawing.Image]::FromFile($_.FullName); $t = New-Object System.Drawing.Bitmap $b, 640, ([int](640 * $b.Height / $b.Width))
+            $m = New-Object IO.MemoryStream; $t.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            "IMG $($_.BaseName -replace ' ', '_') $([Convert]::ToBase64String($m.ToArray()))"
+          }
