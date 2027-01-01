@@ -45,6 +45,18 @@ jobs:
         shell: powershell
         run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
 
+      # The runner's Explorer is as elevated as everything else. On most PCs it has the user's normal rights, and
+      # only then can the next step see whether an elevated Glide passes its own rights on.
+      - name: Give the desktop normal rights
+        shell: powershell
+        run: |
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
+          Stop-Process -Name explorer -Force
+          Start-Sleep -Seconds 2
+          runas /trustlevel:0x20000 explorer.exe
+          Start-Sleep -Seconds 15
+          Get-Process explorer | Format-Table Id, StartTime
+
       - name: Test that clicked apps open in front
         shell: powershell
         run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position

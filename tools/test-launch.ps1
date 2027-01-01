@@ -126,7 +126,7 @@ try {
             Check "$name`: comes to the front" ($ms -ge 0) "$ms ms"
             $rights = [L]::Rights($script:p.Id)
             Check "$name`: has the desktop's rights" ($rights -eq $desktop) $rights
-            if ($pin.Title) { $script:p.Refresh(); Check "$name`: gets its argument" ($script:p.MainWindowTitle -like "*$($pin.Title)*") $script:p.MainWindowTitle }
+            if ($pin.Title) { [void](Wait-For { $script:p.Refresh(); $script:p.MainWindowTitle -like "*$($pin.Title)*" } 3000); Check "$name`: gets its argument" ($script:p.MainWindowTitle -like "*$($pin.Title)*") $script:p.MainWindowTitle }
             Stop-Process -Id $script:p.Id
             [void]$script:p.WaitForExit(3000)
             Start-Sleep -Milliseconds 500
