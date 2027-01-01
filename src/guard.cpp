@@ -31,13 +31,18 @@ static bool Detach(const wchar_t* handle) {
     return true;
 }
 
+static BOOL CALLBACK AnnounceWorkArea(HMONITOR m, HDC, LPRECT, LPARAM) {
+    MONITORINFO mi = { sizeof mi };
+    if (GetMonitorInfoW(m, &mi)) SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &mi.rcWork, SPIF_SENDCHANGE);
+    return TRUE;
+}
 static void RestoreTaskbar() {
     for (const wchar_t* cls : { L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd" })
         for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, cls, nullptr));) ShowWindow(h, SW_SHOWNA);
     // Glide stretched the work area over the taskbar's strip. Announcing a work area change makes Explorer put its
     // own strip back, so nothing has to be remembered and every taskbar edge and auto-hide come out right.
-    RECT r;
-    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &r, 0)) SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &r, SPIF_SENDCHANGE);
+    // Once per screen: Glide does it on each screen it shows its dock on.
+    EnumDisplayMonitors(nullptr, nullptr, AnnounceWorkArea, 0);
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {

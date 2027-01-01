@@ -1,5 +1,6 @@
 # Checks the attention notch shown on the screen edge while the dock is hidden: it must pulse, then disappear
-# (OLED-safe), and Glide must go back to 0% CPU. Run with the dock hidden and the mouse away from the right edge.
+# (OLED-safe), and Glide must go back to 0% CPU. Run with the dock hidden and the mouse away from the edge. Needs the
+# dock on the right edge (Glide > Position).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-notch.ps1 -Out <folder for PNGs>
 param([string]$Out = "$env:TEMP\glide-notch-test")
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
