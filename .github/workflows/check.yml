@@ -62,14 +62,15 @@ jobs:
 
   # Start and Quick Settings look and sit like Windows 11's only on this newer server version
   flyouts:
+    needs: check  # test the same exe; this machine has a newer compiler
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build
-        shell: cmd
-        run: build.cmd
+      - uses: actions/download-artifact@v4
+        with:
+          name: Glide
 
       - name: Test Start and Quick Settings beside the dock
         shell: powershell
