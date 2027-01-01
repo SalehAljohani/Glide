@@ -84,4 +84,8 @@ tools\gen-icons.ps1             # regenerates src\icons.h from Fluent UI System 
 Running `Glide.exe` again while it's already running just shows the dock.
 
 Limits: primary monitor only. Emoji in window titles are left out (GDI+ cannot draw them).
-Icons: [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons), MIT (see THIRD-PARTY-NOTICES.md).
+
+## Licence
+
+Glide is free and open source under the [MIT licence](LICENSE): anyone can use, change and share it.
+Icons: [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons), also MIT (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
