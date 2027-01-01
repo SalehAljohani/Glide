@@ -89,7 +89,7 @@ try {
     $lnk = Join-Path $tmp 'Note.lnk'
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = "$env:windir\System32\notepad.exe"; $s.Arguments = "`"$note`""; $s.Save()
     $pins = @(@{ Path = "$env:windir\System32\charmap.exe"; App = 'charmap' }, @{ Path = $lnk; App = 'notepad'; Title = 'glide-argument' })
-    $text = "[Dock]`r`nVersion=1`r`nEdge=Right`r`nIconSize=44`r`n[Pins]`r`nCount=$($pins.Count)`r`n"
+    $text = "[Dock]`r`nVersion=2`r`nEdge=Right`r`nSize=100`r`n[Pins]`r`nCount=$($pins.Count)`r`n"
     for ($i = 0; $i -lt $pins.Count; $i++) { $text += "Pin$($i + 1)=$($pins[$i].Path)`r`n" }
     [IO.File]::WriteAllText($ini, $text, [Text.Encoding]::Unicode)
     $g = Start-Process $Exe -PassThru
@@ -113,9 +113,9 @@ try {
             [L]::Move($scr.Right - 1, [int]($scr.Height / 2))
             if ((Wait-For $visible 3000) -lt 0) { Check "$name`: the dock shows" $false; continue }
             Start-Sleep -Milliseconds 500
-            # Start is first, then the pins: 12 px padding, 44 px icons 11 px apart
+            # Start is first, then the pins: 6 px padding, 40 px tiles 4 px apart
             $d = [L]::Glass(); $z = [L]::Scale($script:dock)
-            $x = [int](($d.L + $d.R) / 2); $y = [int]($d.T + (12 + ($i + 1) * 55 + 22) * $z)
+            $x = [int](($d.L + $d.R) / 2); $y = [int]($d.T + (6 + ($i + 1) * 44 + 20) * $z)
             $sent = [L]::Click($x, $y)
             $script:p = $null
             $opened = Wait-For { $script:p = Get-Process $pin.App -ErrorAction SilentlyContinue | Where-Object { $old -notcontains $_.Id } | Select-Object -First 1; $null -ne $script:p } 8000
