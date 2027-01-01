@@ -256,6 +256,10 @@ static void StyleGlass(HWND h) {
         const theme::Rgba t = gLook.tint;
         ACCENTPOLICY ap = { gCfg.material == theme::Material::Solid ? 1 : 4, 2, (DWORD)t.a << 24 | (DWORD)t.b << 16 | (DWORD)t.g << 8 | t.r, 0 };
         WINCOMPATTR d = { 19, &ap, sizeof ap };
+        // a window that is already blurred keeps its old colour when only the colour changes, so switch the blur off first
+        ACCENTPOLICY none = {};
+        WINCOMPATTR off = { 19, &none, sizeof none };
+        swca(h, &off);
         swca(h, &d);
     }
 }

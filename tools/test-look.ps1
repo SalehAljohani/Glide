@@ -73,6 +73,12 @@ function Pick([int]$row, [int]$i, [int]$n, [double]$z) {
     [D]::Click($script:pop, [int]($r.L + $m + (20 + 280 * ($i + 0.5) / $n) * $z), [int]($r.T + $m + (88 + 64 * $row) * $z))
     Start-Sleep -Milliseconds 500
 }
+# of the dock's own material, in the strip beside the icons
+function Brightness {
+    $g = [D]::Glass($script:pop, [math]::Ceiling(10 * $z)); $bmp = New-Object System.Drawing.Bitmap 1, 1
+    $c = [System.Drawing.Graphics]::FromImage($bmp); $c.CopyFromScreen([int]($g.L + 3 * $z), [int](($g.T + $g.B) / 2), 0, 0, $bmp.Size); $c.Dispose()
+    $v = $bmp.GetPixel(0, 0).GetBrightness() * 255; $bmp.Dispose(); [int]$v
+}
 function Saved([string]$key) { if ([IO.File]::ReadAllText($ini) -match "(?m)^$key=(.*?)\s*$") { $Matches[1] } }
 function Open-Panel {
     & $Exe --appearance
@@ -99,7 +105,7 @@ try {
     foreach ($mat in 'Glass', 'Frosted', 'Solid') {
         Pick 0 $k 3 $z; $k++
         Check "material $mat is saved" ((Saved 'Material') -eq $mat)
-        foreach ($c in 1, 2) { Pick 1 $c 3 $z; Check "$mat, colours $c are saved" ((Saved 'Theme') -eq "$c"); Shot "$mat-$(('', 'dark', 'light')[$c])" $s }
+        foreach ($c in 1, 2) { Pick 1 $c 3 $z; Check "$mat, colours $c are saved" ((Saved 'Theme') -eq "$c"); $b = Brightness; Check "$mat, colours $c show on the dock" ($(if ($c -eq 1) { $b -lt 120 } else { $b -gt 150 })) "brightness $b"; Shot "$mat-$(('', 'dark', 'light')[$c])" $s }
     }
     Pick 2 2 4 $z; Check 'accent is saved' ((Saved 'Accent') -eq 'Amber'); Shot 'Solid-light-amber' $s
     Pick 1 1 3 $z; Pick 0 0 3 $z
