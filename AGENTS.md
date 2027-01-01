@@ -28,6 +28,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 | `tools/rebuild-and-restart.ps1` | dev loop: quit, rebuild, start |
 | `tools/test-notch.ps1` | checks the attention notch pulses then disappears, and idle CPU/RAM |
 | `tools/test-start-close.ps1` | times how long closing Start takes to settle (Windows vs the dock), and idle CPU/RAM |
+| `tools/perf-check.ps1` | runs a build, shows/hides the dock and checks idle CPU, RAM, handles, threads and show time, optionally against another build |
 | `tools/test-menu-dismiss.ps1` | checks the right-click menu opens clear of Start and always closes, and idle CPU/RAM |
 | `tools/test-taskbar-restore.ps1` | kills Glide in several ways and checks the Windows taskbar comes back, and idle CPU/RAM |
 
@@ -41,7 +42,8 @@ Glide.exe --quit                 # quits cleanly and restores the Windows taskba
 tools\rebuild-and-restart.ps1    # quit, rebuild, start
 ```
 
-There are no automated tests: check changes by running the dock and looking at it at full resolution.
+Every pull request is built and its CPU, RAM, handles, threads and show time are compared with `main` on GitHub
+(`.github/workflows/check.yml`). That can't judge looks or real use: also run the dock and look at it at full resolution.
 Watch CPU in Task Manager while the dock is hidden; it must stay at 0.
 
 ## Git workflow
