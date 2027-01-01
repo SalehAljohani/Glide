@@ -9,8 +9,9 @@ Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class L {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-  [StructLayout(LayoutKind.Sequential)] struct MOUSE { public uint type; public int dx, dy; public uint data, flags, time; public IntPtr extra; }
-  [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, MOUSE[] i, int size);
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public MOUSEINPUT m; }
+  [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, INPUT[] i, int size);
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string n);
@@ -34,8 +35,8 @@ public static class L {
   public static void Move(int x, int y) { Real(); SetCursorPos(x, y); }
   public static bool Click(int x, int y) {
     Move(x, y); System.Threading.Thread.Sleep(250);
-    MOUSE[] i = new MOUSE[1]; i[0].flags = 2; uint n = SendInput(1, i, Marshal.SizeOf(typeof(MOUSE)));
-    System.Threading.Thread.Sleep(60); i[0].flags = 4; return n + SendInput(1, i, Marshal.SizeOf(typeof(MOUSE))) == 2;
+    INPUT[] i = new INPUT[1]; i[0].m.flags = 2; uint n = SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
+    System.Threading.Thread.Sleep(60); i[0].m.flags = 4; return n + SendInput(1, i, Marshal.SizeOf(typeof(INPUT))) == 2;
   }
   public static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
   public static string Rights(uint pid) {
@@ -94,7 +95,7 @@ try {
         for ($n = 1; $n -le $Clicks; $n++) {
             $name = "$([IO.Path]::GetFileName($pin.Path)), click $n"
             $r = [L]::Rect($other.MainWindowHandle)
-            [void][L]::Click([int](($r.L + $r.R) / 2), $r.T + 12)
+            if (-not [L]::Click([int](($r.L + $r.R) / 2), $r.T + 12)) { throw 'Windows did not take the mouse click' }
             $front = (Wait-For { [L]::Pid([L]::GetForegroundWindow()) -eq $other.Id } 2000) -ge 0
             [void](Wait-For $hidden 10000)
             $old = @(Get-Process $pin.App -ErrorAction SilentlyContinue | ForEach-Object Id)
