@@ -28,6 +28,14 @@ public static class F {
   }
   [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static void Toggle(IntPtr dock) { PostMessage(dock, 0x312, new IntPtr(1), IntPtr.Zero); }   // WM_HOTKEY: same path as Win+`
+  // Start takes the keyboard focus in the search box's window, which is not the one you see, so look its own window up
+  public static IntPtr StartWindow() {
+    for (IntPtr h = IntPtr.Zero; (h = FindWindowEx(IntPtr.Zero, h, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero;) {
+      uint id; GetWindowThreadProcessId(h, out id);
+      try { if (System.Diagnostics.Process.GetProcessById((int)id).ProcessName == "StartMenuExperienceHost") return h; } catch (ArgumentException) {}
+    }
+    return IntPtr.Zero;
+  }
   public static void Keys(params byte[] k) {
     foreach (byte b in k) keybd_event(b, 0, 0, IntPtr.Zero);
     for (int i = k.Length - 1; i >= 0; i--) keybd_event(k[i], 0, 2, IntPtr.Zero);
@@ -55,6 +63,7 @@ function Open-Flyout([byte[]]$keys, [string]$name) {
     [F]::Keys($keys); Start-Sleep -Milliseconds 1800
     $h = [F]::GetForegroundWindow(); $id = 0; [void][F]::GetWindowThreadProcessId($h, [ref]$id)
     $proc = (Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName
+    if ($proc -in $hosts -and $keys.Count -eq 1) { $h = [F]::StartWindow() }
     $r = [pscustomobject]@{ Proc = $proc; Rect = [F]::Rect($h); Dock = [F]::Glass() }
     Shot $name
     if ($proc -in $hosts) { [F]::Keys(0x1B) }
