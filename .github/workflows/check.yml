@@ -27,16 +27,21 @@ jobs:
           whoami; query session
           function Show([string]$n) { Get-Process $n -ErrorAction SilentlyContinue | ForEach-Object { "$n $($_.Id) session $($_.SessionId) $([L]::Rights($_.Id))" } }
           Show explorer
+          "sid $((New-Object Security.Principal.NTAccount $env:USERNAME).Translate([Security.Principal.SecurityIdentifier]).Value -replace '.*-')"
+          Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System FilterAdministratorToken 1 -Type DWord
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
-          '--- runas notepad'; cmd /c "runas /trustlevel:0x20000 notepad.exe 2>&1"; "exit $LASTEXITCODE"; Start-Sleep 3; Show notepad
+          $pw = "G$([guid]::NewGuid())!"; "::add-mask::$pw"
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          Set-LocalUser $env:USERNAME -Password $sec
+          $cred = New-Object PSCredential $env:USERNAME, $sec
+          '--- notepad'; Start-Process C:\Windows\System32\notepad.exe -Credential $cred -WorkingDirectory C:\; Start-Sleep 3; Show notepad
           Stop-Process -Name explorer -Force; Start-Sleep 2
-          '--- runas explorer, full path'; cmd /c "runas /trustlevel:0x20000 C:\Windows\explorer.exe 2>&1"; "exit $LASTEXITCODE"; Start-Sleep 10; Show explorer
+          '--- explorer'; Start-Process C:\Windows\explorer.exe -Credential $cred -WorkingDirectory C:\ -LoadUserProfile; Start-Sleep 12; Show explorer
           "tray $([L]::FindWindow('Shell_TrayWnd', [NullString]::Value))"
-          Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; Start-Sleep 2
-          '--- limited task'
-          $act = New-ScheduledTaskAction -Execute C:\Windows\explorer.exe
-          $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-          Register-ScheduledTask glide-shell -Action $act -Principal $who | Out-Null; Start-ScheduledTask glide-shell; Start-Sleep 10; Show explorer
-          "tray $([L]::FindWindow('Shell_TrayWnd', [NullString]::Value))"
-          Get-ScheduledTaskInfo glide-shell | Format-List LastTaskResult
           Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select -First 3 | Format-List Message
+      - name: Build
+        shell: cmd
+        run: build.cmd
+      - name: Launch
+        shell: powershell
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe
