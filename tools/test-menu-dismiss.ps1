@@ -2,6 +2,7 @@
 # Start icon) with and without Start, the notification centre and Quick Settings open, then dismisses it with an
 # outside click, Win and Alt+Tab. Each time the menu must open with the flyout gone, and then close. Also reports
 # Glide's idle CPU/RAM. Clicks land on -OutX,-OutY: pick a harmless spot such as empty desktop.
+# Needs the dock on the right edge (Glide > Position).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-menu-dismiss.ps1 -X <x> -Y <y> -OutX <x> -OutY <y>
 param([int]$X, [int]$Y, [int]$OutX, [int]$OutY, [string]$Out = "$env:TEMP\glide-menu-test")
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing

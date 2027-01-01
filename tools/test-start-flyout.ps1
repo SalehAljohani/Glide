@@ -52,9 +52,8 @@ Shot '2-after-click'
 $fg = FgProcess
 $pop = [W]::FindWindow('GlidePop', [NullString]::Value)
 $dock = [W]::FindWindow('GlideDock', [NullString]::Value)
-$r = New-Object W+RECT; [void][W]::GetWindowRect($dock, [ref]$r)
 $popUp = $pop -ne [IntPtr]::Zero -and [W]::IsWindowVisible($pop)
-$dockOut = $r.L -lt $scr.Right - 20
+$dockOut = [W]::IsWindowVisible($dock)
 "Start open after Win: $startUp | foreground after click: $fg | popup shown: $popUp | dock out: $dockOut"
 Key 0x1B; Start-Sleep -Milliseconds 300                       # tidy up
 [void][W]::SetCursorPos($scr.Width / 2, $scr.Height / 2); Start-Sleep -Seconds 3

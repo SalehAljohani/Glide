@@ -41,6 +41,17 @@ jobs:
         shell: powershell
         run: .\tools\test-settings.ps1 -Exe .\Glide.exe
 
+      - name: Test the dock on every edge
+        shell: powershell
+        run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Position screenshots
+          path: position
+          retention-days: 7
+
       - uses: actions/upload-artifact@v4
         with:
           name: Glide

@@ -5,8 +5,8 @@
 > The code was reviewed and tested by the maintainer, but please report anything that looks off in
 > [Issues](https://github.com/SalehAljohani/Glide/issues).
 
-A small native dock for the right edge of the screen that replaces the Windows taskbar.
-It stays hidden until you push the mouse against the right edge, then glides in.
+A small native dock that replaces the Windows taskbar, on the edge you like: left, right, top or bottom.
+It stays hidden until you push the mouse against that edge, on any of your screens, then glides in.
 
 - **Lightweight:** one ~420 KB exe (C++ / Win32 / GDI+ / DWM), no runtime to install.
   While hidden it uses **0 CPU**: no timers and no polling, it only wakes on OS events.
@@ -33,9 +33,9 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 
 | Where | Click | Right-click | Other |
 |---|---|---|---|
-| Right screen edge | (hover) shows the dock | | **Win + `** toggles it from the keyboard. Over a fullscreen app, hold the pointer at the edge a moment |
-| Start logo | Start menu (opens on the right) | power-user menu, Task Manager, Settings, Taskbar settings | |
-| App icon | open; if open, focus it; if focused, minimise; several windows: cycle | recent files, new window, run as admin, keep in / remove from dock, move up/down, open file location, close all windows, **End task** (force-ends the app and its helper processes right away, also when it only runs in the tray) | middle-click or Shift+click: new window. Hover: live window previews (click to switch, × or middle-click to close) |
+| The dock's screen edge | (hover) shows the dock | | **Win + `** toggles it from the keyboard. Over a fullscreen app, hold the pointer at the edge a moment |
+| Start logo | Start menu (opens where the Windows taskbar is, see below) | power-user menu, Task Manager, Settings, Taskbar settings | |
+| App icon | open; if open, focus it; if focused, minimise; several windows: cycle | recent files, new window, run as admin, keep in / remove from dock, move it along the dock, open file location, close all windows, **End task** (force-ends the app and its helper processes right away, also when it only runs in the tray) | middle-click or Shift+click: new window. Hover: live window previews (click to switch, × or middle-click to close) |
 | Downloads (and any pinned folder) | recent-files stack, newest first | open, remove, move | right-click a file in the stack: open / show in folder |
 | Recycle Bin | open | empty (Windows asks first) | |
 | Network / Bluetooth / Speaker | control centre: Wi-Fi on/off and networks, Ethernet status, Bluetooth on/off, volume slider, mute, output device | the matching Settings page | scroll on the speaker: volume |
@@ -45,7 +45,7 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 - **Running apps:** a dot means running, and a pill marks the app in front.
   Apps that are open but not pinned appear under the first divider.
 - **Attention:** when an app flashes for attention (for example a Discord message), its dot turns orange.
-  While the dock is hidden, a small orange marker pulses on the screen edge at that app's height for a few
+  While the dock is hidden, a small orange marker pulses on the screen edge at that app's place for a few
   seconds, then goes away so nothing static stays lit (safe for OLED screens).
 - **Drag and drop:**
   - Drag a file onto an app to open it there.
@@ -56,7 +56,7 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 ## Settings and quitting
 
 Glide has its own icon in the background-apps list. Click it, or right-click the dock → **Glide**, for:
-magnify, previews, hide the Windows taskbar, start with Windows, theme, icon size and **Quit Glide**.
+magnify, previews, hide the Windows taskbar, show on every screen, start with Windows, position, theme, icon size and **Quit Glide**.
 
 The settings file is `%APPDATA%\Glide\glide.ini`. Use "Edit settings file…" and then "Reload settings".
 That file also has `ShowDelay` and `HideDelay` (ms) and the pin list.
@@ -66,10 +66,12 @@ Glide adds itself to the Start menu, so you can start it again from there.
 
 ## The Windows taskbar
 
-Keep the Windows taskbar position on **Right** (Settings → Personalization → Taskbar → Taskbar behaviors).
-Then Start, Search and Quick Settings open on the right, next to the dock.
+Put the Windows taskbar on the same edge as the dock if your Windows offers it (Settings → Personalization →
+Taskbar → Taskbar behaviors). Then Start, Search and Quick Settings open next to the dock.
 
 While Glide runs it hides the real taskbar and gives its strip back to your windows, so maximised windows reach the edge.
+With several screens it does that on each of them, and the dock comes out on whichever screen you push. Turn off
+**Show on every screen** to keep the dock on the main screen and the normal taskbar on the others.
 It brings both back when it quits or crashes.
 
 ## Build
@@ -83,7 +85,7 @@ tools\gen-icons.ps1             # regenerates src\icons.h from Fluent UI System 
 
 Running `Glide.exe` again while it's already running just shows the dock.
 
-Limits: primary monitor only. Emoji in window titles are left out (GDI+ cannot draw them).
+Limits: emoji in window titles are left out (GDI+ cannot draw them).
 
 ## Licence
 
