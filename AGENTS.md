@@ -35,6 +35,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 | `tools/perf-check.ps1` | runs a build, shows/hides the dock and checks idle CPU, RAM, handles, threads and show time, optionally against another build |
 | `tools/test-position.ps1` | checks the dock, its slide and its popups on all four edges of every screen, and idle CPU |
 | `tools/test-flyouts.ps1` | checks that Start, Quick Settings and notifications open clear of a dock on the taskbar's edge |
+| `tools/test-launch.ps1` | clicks pins with the real mouse: apps open, come to the front, get their arguments and the same rights as the desktop |
 | `tools/test-settings.ps1` | checks the settings file: size migration, typed sizes, saved pins |
 | `tools/test-look.ps1` | clicks through the appearance panel, checks each choice applies and is saved, and takes screenshots of the themes |
 | `tools/test-menu-dismiss.ps1` | checks the right-click menu opens clear of Start and always closes, and idle CPU/RAM |
