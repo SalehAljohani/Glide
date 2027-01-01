@@ -1,6 +1,6 @@
-// Glide: a lightweight, auto-hiding dock for the right edge of the screen.
+// Glide: a lightweight, auto-hiding dock for any edge of the screen, on every monitor.
 // Native Win32 + GDI+ + DirectWrite + DWM. While the dock is hidden nothing polls: no timers run and no frames are drawn.
-// It only wakes on OS events (shell hook, the 1px edge trigger, tray / sound / network callbacks, hotkey).
+// It only wakes on OS events (shell hook, the thin edge triggers, tray / sound / network callbacks, hotkey).
 
 #define UNICODE
 #define _UNICODE
@@ -32,6 +32,7 @@ namespace Gdiplus { using std::max; using std::min; }
 #include "system.h"
 #include "tray.h"
 #include "icons.h"
+#include "edge.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -65,9 +66,9 @@ enum : UINT { WM_APP_HIDETB = WM_APP + 1, WM_APP_SHOW, WM_APP_SYS, WM_APP_TRAY, 
 // ------------------------------------------------------------------ basics
 static HINSTANCE gInst;
 static DWORD gSelfPid;
-static float gScale = 1.f;
-static RECT gMon;
-static HWND gDock, gDockGlass, gPop, gPopGlass, gEdge, gNotch;
+static float gScale = 1.f;   // of the screen the dock is on
+static RECT gMon;            // that screen
+static HWND gDock, gDockGlass, gPop, gPopGlass, gNotch;
 static UINT gShellMsg, gTaskbarCreated;
 
 static float S(float v) { return v * gScale; }
@@ -86,7 +87,8 @@ static void Open(const wchar_t* what, const wchar_t* args = nullptr) { ShellExec
 // ------------------------------------------------------------------ config
 struct Config {
     int iconSize = 44, hoverZoom = 116, showDelay = 80, hideDelay = 350, theme = 0;
-    bool previews = true, hideTaskbar = true;
+    bool previews = true, hideTaskbar = true, allScreens = true;
+    Edge edge = Edge::Right;
     vector<wstring> pins;
 };
 static Config gCfg;
@@ -109,6 +111,8 @@ static void SaveConfig() {
     CfgPut(L"Dock", L"Theme", std::to_wstring(gCfg.theme));
     CfgPut(L"Dock", L"Previews", gCfg.previews ? L"1" : L"0");
     CfgPut(L"Dock", L"HideTaskbar", gCfg.hideTaskbar ? L"1" : L"0");
+    CfgPut(L"Dock", L"Edge", kEdgeNames[(int)gCfg.edge]);
+    CfgPut(L"Dock", L"AllScreens", gCfg.allScreens ? L"1" : L"0");
     WritePrivateProfileStringW(L"Pins", nullptr, nullptr, gCfgPath.c_str());
     CfgPut(L"Pins", L"Count", std::to_wstring(gCfg.pins.size()));
     for (size_t i = 0; i < gCfg.pins.size(); i++) CfgPut(L"Pins", L"Pin" + std::to_wstring(i + 1), gCfg.pins[i]);
@@ -157,6 +161,10 @@ static void LoadConfig() {
     gCfg.theme = std::clamp(CfgInt(L"Theme", 0), 0, 2);
     gCfg.previews = CfgInt(L"Previews", 1) != 0;
     gCfg.hideTaskbar = CfgInt(L"HideTaskbar", 1) != 0;
+    gCfg.allScreens = CfgInt(L"AllScreens", 1) != 0;
+    wchar_t edge[16];
+    GetPrivateProfileStringW(L"Dock", L"Edge", L"", edge, ARRAYSIZE(edge), gCfgPath.c_str());
+    for (int k = 0; k < (int)ARRAYSIZE(kEdgeNames); k++) if (!_wcsicmp(edge, kEdgeNames[k])) gCfg.edge = (Edge)k;
     int n = (int)GetPrivateProfileIntW(L"Pins", L"Count", -1, gCfgPath.c_str());
     if (n < 0) { ImportTaskbarPins(); SaveConfig(); return; }
     for (int i = 1; i <= n; i++) {
@@ -242,9 +250,10 @@ struct Surface {
         if (dc) { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); }
         dc = nullptr; bmp = old = nullptr; bits = nullptr; w = h = 0;
     }
-    void Present(HWND hw, int x, int y, BYTE alpha = 255) {
-        POINT src = { 0, 0 }, dst = { x, y };
-        SIZE sz = { w, h };
+    void Present(HWND hw, int x, int y, BYTE alpha = 255) { Present(hw, x, y, { 0, 0, w, h }, alpha); }
+    void Present(HWND hw, int x, int y, const RECT& part, BYTE alpha = 255) {   // part: the piece of the surface shown at x, y
+        POINT src = { part.left, part.top }, dst = { x, y };
+        SIZE sz = { Width(part), Height(part) };
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
         UpdateLayeredWindow(hw, nullptr, &dst, &sz, dc, &src, 0, &bf, ULW_ALPHA);
     }
@@ -798,7 +807,7 @@ struct Item {
     Bitmap* fallback = nullptr;   // icon from the window itself, when the shell has none
     vector<HWND> wins;
     bool active = false, attention = false;
-    float top = 0, h = 0, hitTop = 0, hitBottom = 0, zoom = 1;
+    float pos = 0, len = 0, hit0 = 0, hit1 = 0, zoom = 1;   // along the dock, from its start (top or left)
     double bounce = 0;
     int order = 0;
 };
@@ -949,62 +958,182 @@ static void RebuildModel() {
         if (!it.iconSrc.empty()) { CachedIcon(it.iconSrc, BasePx()); if (gCfg.hoverZoom > 100) CachedIcon(it.iconSrc, ZoomPx()); }
 }
 
+// ------------------------------------------------------------------ screens
+// One dock serves every screen: each has its own invisible trigger strip on the chosen edge, and the dock comes out
+// on the screen whose strip was pushed. So extra screens cost one tiny window each, not another dock.
+struct Screen {
+    HMONITOR mon = nullptr;
+    RECT rc = {};
+    float scale = 1;
+    bool inner = false;   // another screen continues past the dock's edge, so the pointer doesn't stop there
+    HWND edge = nullptr;  // trigger strip
+};
+static vector<Screen> gScreens;   // the primary one first; only that one when "Show on every screen" is off
+static int gCur;                  // the screen the dock is on, or was last
+static HWND MakeEdge(int screen);
+static void DestroyEdge(HWND h);
+
+static BOOL CALLBACK AddScreen(HMONITOR m, HDC, LPRECT, LPARAM lp) {
+    auto& v = *(vector<Screen>*)lp;
+    MONITORINFO mi = { sizeof mi };
+    if (!GetMonitorInfoW(m, &mi)) return TRUE;
+    bool primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    if (!primary && !gCfg.allScreens) return TRUE;
+    Screen s;
+    s.mon = m; s.rc = mi.rcMonitor;
+    UINT dx = 96, dy = 96;
+    if (FAILED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 96;
+    s.scale = dx / 96.f;
+    v.insert(primary ? v.begin() : v.end(), s);
+    return TRUE;
+}
+static vector<Screen> ReadScreens() {
+    vector<Screen> v;
+    EnumDisplayMonitors(nullptr, nullptr, AddScreen, (LPARAM)&v);
+    return v;
+}
+static void SelectScreen(int i) {
+    gCur = i;
+    gMon = gScreens[i].rc;
+    gScale = gScreens[i].scale;
+}
+static bool ScreensChanged() {
+    vector<Screen> now = ReadScreens();
+    if (now.empty()) return false;
+    return !std::equal(now.begin(), now.end(), gScreens.begin(), gScreens.end(),
+                       [](const Screen& a, const Screen& b) { return EqualRect(&a.rc, &b.rc) && a.scale == b.scale; });
+}
+static void UpdateScreens() {
+    vector<Screen> now = ReadScreens();
+    if (now.empty()) return;   // every display is off or reconnecting: keep what we know until Windows reports again
+    HMONITOR cur = gCur < (int)gScreens.size() ? gScreens[gCur].mon : nullptr;
+    int sel = 0;
+    for (int i = 0; i < (int)now.size(); i++) {
+        now[i].edge = i < (int)gScreens.size() ? gScreens[i].edge : MakeEdge(i);
+        if (now[i].mon == cur) sel = i;
+    }
+    for (size_t i = now.size(); i < gScreens.size(); i++) DestroyEdge(gScreens[i].edge);
+    gScreens.swap(now);
+    SelectScreen(sel);
+}
+static int ScreenOf(HMONITOR m) {   // -1: a screen the dock doesn't serve
+    for (int i = 0; i < (int)gScreens.size(); i++) if (gScreens[i].mon == m) return i;
+    return -1;
+}
+static int CursorScreen() {
+    POINT pt; GetCursorPos(&pt);
+    return std::max(0, ScreenOf(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)));
+}
+
 // ------------------------------------------------------------------ layout
-static float gIcon, gGap, gPad, gMargin, gPanelW, gPanelH, gOver;
+static float gIcon, gGap, gPad, gMargin, gPanelW, gPanelH;
 static RECT gPanelScr;   // panel rect on screen when fully shown
-static int gLayerW, gLayerH;
+static RECT gLayerScr;   // the drawing layer around it: room for the shadow, labels and bouncing icons
 static int BasePx() { return (int)gIcon; }
 static int ZoomPx() { return (int)lroundf(gIcon * gCfg.hoverZoom / 100.f); }
 static float PanelRadius() { return GlassRadius(); }
 
+static float EdgeSpace(const Screen& s) { return (float)AlongLength(s.rc, gCfg.edge) - 24 * s.scale; }   // longest dock that fits
+
+// The clock's two lines. AM/PM is left out when `maxW` is given and it would crowd the panel's sides.
+static void ClockText(const SYSTEMTIME& st, float maxW, wstring& time, wstring& date) {
+    wchar_t t[32] = {}, d[32] = {};
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 32);
+    if (maxW > 0 && TextWidth(t, GetFont(1, S(12.5f))) > maxW) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d", d, 32, nullptr);
+    time = t; date = d;
+}
+// Along the top or bottom the clock is as wide as its longest text, so the dock doesn't change size as time passes.
+static float ClockWidth() {
+    float w = 0;
+    for (WORD day = 20; day < 27; day++) {   // every weekday, with two-digit dates and hours
+        SYSTEMTIME st = {};
+        st.wYear = 2026; st.wMonth = 9; st.wDay = day; st.wHour = day % 2 ? 10 : 22; st.wMinute = 58;
+        wstring t, d;
+        ClockText(st, 0, t, d);
+        w = std::max({ w, TextWidth(t, GetFont(1, S(12.5f))), TextWidth(d, GetFont(0, S(10.5f))) });
+    }
+    return R(w + S(8));
+}
+
+static void PlaceEdges(float naturalLen) {   // naturalLen: the dock's unshrunk length at 100% scale
+    for (Screen& s : gScreens) {
+        int len = (int)(std::min(naturalLen * s.scale, EdgeSpace(s)) + 48 * s.scale);
+        RECT beyond = BoxAtEdge(s.rc, gCfg.edge, -1, 1, len);
+        s.inner = MonitorFromRect(&beyond, MONITOR_DEFAULTTONULL) != nullptr;
+        // an outer edge stops the pointer, so 1 px is enough; between two screens it needs something to land on
+        RECT r = BoxAtEdge(s.rc, gCfg.edge, 0, s.inner ? std::max(2, (int)(3 * s.scale)) : 1, len);
+        SetWindowPos(s.edge, HWND_TOPMOST, r.left, r.top, Width(r), Height(r), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
 static void Layout() {
-    float icon = R(S((float)gCfg.iconSize));
+    const bool column = IsColumn(gCfg.edge);
+    float icon = R(S((float)gCfg.iconSize)), len = 0, natural = 0;
     for (int pass = 0; pass < 2; pass++) {
         gIcon = icon;
         // a little roomier than before: the panel is ~1.1x the old width (44 px icons: 62 -> 68 px) so the clock has
         // breathing room, and icons sit further apart
         gGap = R(icon * 0.24f);
         gPad = R(icon * 0.27f);
-        float ctlH = R(icon * 0.8f), y = gPad;
+        float at = gPad;
         for (size_t i = 0; i < gItems.size(); i++) {
             Item& it = gItems[i];
-            it.h = it.kind == KSep ? R(icon * 0.2f) : it.kind == KClock ? R(icon * 0.84f) : IsCtl(it.kind) ? ctlH : icon;
+            it.len = it.kind == KSep ? R(icon * 0.2f) : it.kind == KClock ? (column ? R(icon * 0.84f) : ClockWidth())
+                   : IsCtl(it.kind) ? R(icon * 0.8f) : icon;
             if (i) {
                 bool a = IsCtl(gItems[i - 1].kind), b = IsCtl(it.kind);
                 float gap = a && b ? R(S(2)) : a != b ? gGap + R(S(4)) : gGap;   // controls sit tight inside their group
-                gItems[i - 1].hitBottom = y + gap / 2;
-                y += gap;
-                it.hitTop = y - gap / 2;
-            } else it.hitTop = 0;
-            it.top = y;
-            y += it.h;
+                gItems[i - 1].hit1 = at + gap / 2;
+                at += gap;
+                it.hit0 = at - gap / 2;
+            } else it.hit0 = 0;
+            it.pos = at;
+            at += it.len;
         }
-        if (!gItems.empty()) gItems.back().hitBottom = y + gPad;
-        gPanelH = R(y + gPad);
-        gPanelW = R(icon + 2 * gPad);
-        float avail = (float)(gMon.bottom - gMon.top) - S(24);
-        if (gPanelH <= avail || pass) break;
-        icon = floorf(icon * avail / gPanelH);   // too many items: shrink rather than overflow
+        len = R(at + gPad);
+        if (!gItems.empty()) gItems.back().hit1 = len;
+        if (!pass) natural = len / gScale;
+        float avail = EdgeSpace(gScreens[gCur]);
+        if (len <= avail || pass) break;
+        icon = floorf(icon * avail / len);   // too many items: shrink rather than overflow
     }
     gMargin = R(S(6));
-    gOver = R(S(20));
-    gPanelScr.right = gMon.right - (LONG)gMargin;
-    gPanelScr.left = gPanelScr.right - (LONG)gPanelW;
-    gPanelScr.top = gMon.top + ((gMon.bottom - gMon.top) - (LONG)gPanelH) / 2;
-    gPanelScr.bottom = gPanelScr.top + (LONG)gPanelH;
-    gLayerW = (int)(gPanelW + gMargin + S(320));
-    gLayerH = (int)(gPanelH + 2 * gOver);
-    if (gEdge)
-        SetWindowPos(gEdge, HWND_TOPMOST, gMon.right - 1, gPanelScr.top - (int)S(24), 1, (int)gPanelH + (int)S(48), SWP_NOACTIVATE);
+    gPanelScr = BoxAtEdge(gMon, gCfg.edge, (int)gMargin, (int)R(icon + 2 * gPad), (int)len);
+    gPanelW = (float)Width(gPanelScr);
+    gPanelH = (float)Height(gPanelScr);
+    // labels open away from the edge: beside a column they need their full width, over a row only their height,
+    // but there they can also stick out past the ends of the dock
+    gLayerScr = gPanelScr;
+    Grow(gLayerScr, gCfg.edge, (int)gMargin);
+    Grow(gLayerScr, Opposite(gCfg.edge), (int)S(column ? 320.f : 56.f));
+    GrowAlong(gLayerScr, gCfg.edge, (int)S(column ? 20.f : 150.f));
+    PlaceEdges(natural);
 }
-static float PanelX() { return (float)gLayerW - gMargin - gPanelW; }   // panel left inside the layer
+// the panel's corner inside the layer
+static PointF PanelOrigin() { return PointF((float)(gPanelScr.left - gLayerScr.left), (float)(gPanelScr.top - gLayerScr.top)); }
+static PointF ItemCentre(const Item& it, const PointF& panel) {
+    float mid = it.pos + it.len / 2;
+    return IsColumn(gCfg.edge) ? PointF(panel.X + gPanelW / 2, panel.Y + mid) : PointF(panel.X + mid, panel.Y + gPanelH / 2);
+}
+static int ItemMidOnScreen(const Item& it) { return AlongStart(gPanelScr, gCfg.edge) + (int)lroundf(it.pos + it.len / 2); }
+// p moved towards the dock's screen edge (away from it when by < 0)
+static PointF TowardsEdge(PointF p, float by) {
+    (IsColumn(gCfg.edge) ? p.X : p.Y) += OutSign(gCfg.edge) * by;
+    return p;
+}
+// A box centred on c, given its size along the dock and its size across it
+static RectF AlignedBox(const PointF& c, float along, float across) {
+    float w = IsColumn(gCfg.edge) ? across : along, h = IsColumn(gCfg.edge) ? along : across;
+    return RectF(c.X - w / 2, c.Y - h / 2, w, h);
+}
 
 // ------------------------------------------------------------------ state
 static bool gVisible, gFrameOn, gDirty, gTracking, gMenuOpen, gDragging, gShowPending, gSticky, gEntered;
 static bool gByStart, gStartFocused, gFastHide;   // shown by Start/Search; which then had focus; hiding in a quick slide
 static float gSlide = 0, gSlideTarget = 0;
 static double gLastFrame, gLastInside, gPeekUntil;
-static int gHover = -1, gPressed = -1;
+static int gHover = -1, gPressed = -1, gShowScreen;   // gShowScreen: whose strip started the pending show
 static vector<wstring> gDragFiles;
 
 static NetState gNet;
@@ -1017,7 +1146,11 @@ static void Kick();
 static void ClosePopup();
 
 static float EaseOut(float t) { return 1 - powf(1 - t, 4); }
-static int SlideDx() { return (int)lroundf((1 - EaseOut(gSlide)) * (gPanelW + gMargin + S(18))); }
+static POINT SlideBy() {   // how far the dock still is from its place, towards its edge
+    float depth = IsColumn(gCfg.edge) ? gPanelW : gPanelH;
+    int d = OutSign(gCfg.edge) * (int)lroundf((1 - EaseOut(gSlide)) * (depth + gMargin + S(18)));
+    return IsColumn(gCfg.edge) ? POINT{ d, 0 } : POINT{ 0, d };
+}
 
 static float ZoomTarget(int i) {
     const Item& it = gItems[i];
@@ -1095,16 +1228,13 @@ static void DrawStartLogo(Graphics& g, float cx, float cy, float size, bool dim)
     for (int k = 0; k < 4; k++) FillRound(g, &br, RectF(x0 + (k % 2) * (q + gap), y0 + (k / 2) * (q + gap), q, q), q * 0.12f);
 }
 
-static void DrawClock(Graphics& g, float px, float cy) {
+static void DrawClock(Graphics& g, const PointF& c, float w) {
     SYSTEMTIME st; GetLocalTime(&st);
-    wchar_t t[32] = {}, d[32] = {};
-    TFont* ft = GetFont(1, S(12.5f));
-    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 32);
-    // AM/PM only when it leaves at least 8 px on each side; otherwise the time crowds the panel edges
-    if (TextWidth(g, t, ft) > gPanelW - S(16)) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
-    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d", d, 32, nullptr);
-    Txt(g, t, RectF(px, cy - S(15), gPanelW, S(16)), ft, Fg(), StringAlignmentCenter, StringAlignmentCenter);
-    Txt(g, d, RectF(px, cy + S(1), gPanelW, S(14)), GetFont(0, S(10.5f)), Fg(165), StringAlignmentCenter, StringAlignmentCenter);
+    wstring t, d;
+    // in a column AM/PM only shows when it leaves at least 8 px on each side; a row makes room for it
+    ClockText(st, IsColumn(gCfg.edge) ? w - S(16) : 0, t, d);
+    Txt(g, t, RectF(c.X - w / 2, c.Y - S(15), w, S(16)), GetFont(1, S(12.5f)), Fg(), StringAlignmentCenter, StringAlignmentCenter);
+    Txt(g, d, RectF(c.X - w / 2, c.Y + S(1), w, S(14)), GetFont(0, S(10.5f)), Fg(165), StringAlignmentCenter, StringAlignmentCenter);
 }
 
 static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
@@ -1142,34 +1272,40 @@ static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
     }
 }
 
-static void DrawItem(Graphics& g, int i, float px, float py) {
+static void DrawItem(Graphics& g, int i, const PointF& panel) {
     Item& it = gItems[i];
-    float cx = px + gPanelW / 2, cy = py + it.top + it.h / 2, base = gIcon;
+    const bool column = IsColumn(gCfg.edge);
+    PointF c = ItemCentre(it, panel);
+    float cx = c.X, cy = c.Y, base = gIcon;
     if (it.kind == KSep) {
         Pen p(Fg(gDark ? 40 : 38), S(1));
-        float w = R(base * 0.5f);
-        float y = R(cy) + 0.5f;
-        g.DrawLine(&p, cx - w / 2, y, cx + w / 2, y);
+        float half = R(base * 0.5f) / 2;
+        if (column) { float y = R(cy) + 0.5f; g.DrawLine(&p, cx - half, y, cx + half, y); }
+        else { float x = R(cx) + 0.5f; g.DrawLine(&p, x, cy - half, x, cy + half); }
         return;
     }
-    if (it.kind == KClock) { DrawClock(g, px, cy); return; }
+    if (it.kind == KClock) { DrawClock(g, c, column ? gPanelW : it.len); return; }
     if (IsCtl(it.kind)) {
-        if (i == gHover) FillRound(g, i == gPressed ? Fg(gDark ? 44 : 34) : HoverColor(), RectF(R(cx - base / 2 + S(3)), py + it.top, R(base - S(6)), it.h), S(9));
+        if (i == gHover) {
+            RectF b = AlignedBox(c, it.len, R(base - S(6)));
+            b.X = R(b.X); b.Y = R(b.Y);
+            FillRound(g, i == gPressed ? Fg(gDark ? 44 : 34) : HoverColor(), b, S(9));
+        }
         DrawCtl(g, it, cx, cy);
         return;
     }
-    float sz = base * it.zoom, bx = 0;
+    float sz = base * it.zoom;
     if (it.bounce > 0) {
         float t = (float)(Now() - it.bounce);
-        if (t < 1.6f) bx = -S(14) * fabsf(sinf(t * 3.14159f / 0.4f)) * (1 - t / 1.6f);
+        if (t < 1.6f) { PointF b = TowardsEdge(c, -S(14) * fabsf(sinf(t * 3.14159f / 0.4f)) * (1 - t / 1.6f)); cx = b.X; cy = b.Y; }
     }
     bool dim = i == gPressed && i == gHover;
-    if (it.kind == KStart) DrawStartLogo(g, cx + bx, cy, sz, dim);
+    if (it.kind == KStart) DrawStartLogo(g, cx, cy, sz, dim);
     else {
         int want = sz > base + 0.5f ? ZoomPx() : BasePx();
         Bitmap* b = it.iconSrc.empty() ? nullptr : CachedIcon(it.iconSrc, want);
         if (!b) b = it.fallback;
-        if (b) DrawBitmapAt(g, b, cx + bx, cy, sz, dim);
+        if (b) DrawBitmapAt(g, b, cx, cy, sz, dim);
         else {
             RectF t(cx - sz * 0.44f, cy - sz * 0.44f, sz * 0.88f, sz * 0.88f);
             FillRound(g, gAccent, t, t.Width * 0.22f);
@@ -1177,10 +1313,10 @@ static void DrawItem(Graphics& g, int i, float px, float py) {
         }
     }
     if ((it.kind == KApp && !it.wins.empty()) || it.attention) {
-        float dx = px + gPanelW - S(4.5f);
+        PointF m = TowardsEdge(c, (column ? gPanelW : gPanelH) / 2 - S(4.5f));   // between the icon and the screen edge
         SolidBrush b(it.attention ? Color(255, 255, 160, 50) : Fg(gDark ? 215 : 170));
-        if (it.active) { float w = S(3.5f), h = S(12); FillRound(g, &b, RectF(dx - w / 2, cy - h / 2, w, h), w / 2); }
-        else { float d = S(4); g.FillEllipse(&b, dx - d / 2, cy - d / 2, d, d); }
+        if (it.active) FillRound(g, &b, AlignedBox(m, S(12), S(3.5f)), S(3.5f) / 2);
+        else g.FillEllipse(&b, AlignedBox(m, S(4), S(4)));
     }
 }
 
@@ -1188,36 +1324,47 @@ static wstring gPopKey;
 static int gPopKind;   // 0 none, 1 window previews, 2 folder stack, 3 control centre, 4 background apps
 
 // macOS-style tooltip: rounded bubble with a small arrow pointing at the icon
-static void DrawLabel(Graphics& g, int i, float px, float py) {
+static void DrawLabel(Graphics& g, int i, const PointF& panel) {
     const Item& it = gItems[i];
     wstring s = LabelFor(it);
     if (s.empty()) return;
+    const Edge e = gCfg.edge;
     TFont* f = GetFont(0, S(13));
-    float w = R(std::min(TextWidth(g, s, f) + S(22), S(300))), h = R(S(28)), a = S(6), rad = S(7);
-    float iconLeft = px + gPanelW / 2 - gIcon * std::max(1.f, it.zoom) / 2;
-    float right = R(std::min(px, iconLeft) - S(10)), x = right - w, cy = R(py + it.top + it.h / 2), y = cy - h / 2;
-    GraphicsPath p;
-    float d = rad * 2;
-    p.AddArc(x, y, d, d, 180, 90);
-    p.AddArc(right - d, y, d, d, 270, 90);
-    p.AddLine(right, y + rad, right, cy - a);
-    p.AddLine(right, cy - a, right + a, cy);
-    p.AddLine(right + a, cy, right, cy + a);
-    p.AddArc(right - d, y + h - d, d, d, 0, 90);
-    p.AddArc(x, y + h - d, d, d, 90, 90);
+    float w = R(std::min(TextWidth(g, s, f) + S(22), S(300))), h = R(S(28)), a = S(6), rad = S(7), d = rad * 2;
+    PointF c = ItemCentre(it, panel);
+    c.X = R(c.X); c.Y = R(c.Y);
+    // clear of the panel, and of the icon when it is magnified past the panel's side
+    float reach = std::max((IsColumn(e) ? gPanelW : gPanelH) / 2, gIcon * std::max(1.f, it.zoom) / 2) + S(10);
+    PointF mid = TowardsEdge(c, -(reach + (IsColumn(e) ? w : h) / 2));
+    RectF b(R(mid.X - w / 2), R(mid.Y - h / 2), w, h);
+    if (!IsColumn(e)) {   // near the ends of the dock: stay on this screen, the arrow still points at the icon
+        float lo = gMon.left - gLayerScr.left + S(8), hi = gMon.right - gLayerScr.left - S(8) - w;
+        b.X = R(std::max(lo, std::min(b.X, hi)));
+    }
+    float r = b.GetRight(), o = b.GetBottom();
+    GraphicsPath p;   // clockwise from the top left corner, with the arrow in the side that faces the dock
+    p.AddArc(b.X, b.Y, d, d, 180, 90);
+    if (e == Edge::Top) { PointF t[] = { { c.X - a, b.Y }, { c.X, b.Y - a }, { c.X + a, b.Y } }; p.AddLines(t, 3); }
+    p.AddArc(r - d, b.Y, d, d, 270, 90);
+    if (e == Edge::Right) { PointF t[] = { { r, c.Y - a }, { r + a, c.Y }, { r, c.Y + a } }; p.AddLines(t, 3); }
+    p.AddArc(r - d, o - d, d, d, 0, 90);
+    if (e == Edge::Bottom) { PointF t[] = { { c.X + a, o }, { c.X, o + a }, { c.X - a, o } }; p.AddLines(t, 3); }
+    p.AddArc(b.X, o - d, d, d, 90, 90);
+    if (e == Edge::Left) { PointF t[] = { { b.X, c.Y + a }, { b.X - a, c.Y }, { b.X, c.Y - a } }; p.AddLines(t, 3); }
     p.CloseFigure();
     SolidBrush bg(gDark ? Color(242, 38, 38, 42) : Color(246, 250, 250, 251));
     g.FillPath(&bg, &p);
     Pen bd(gDark ? Color(50, 255, 255, 255) : Color(34, 0, 0, 0), S(1));
     g.DrawPath(&bd, &p);
-    Txt(g, s, RectF(x + S(10), y, w - S(20), h), f, Fg(), StringAlignmentCenter, StringAlignmentCenter);
+    Txt(g, s, RectF(b.X + S(10), b.Y, w - S(20), h), f, Fg(), StringAlignmentCenter, StringAlignmentCenter);
 }
 
 // soft shadow outside a rounded panel plus a hairline rim (it also hides the stair-steps of the glass region)
 static void DrawPanelFrame(Graphics& g, const RectF& pr, float rad) {
     for (int k = 4; k >= 1; k--) {
         float e = S(k * 1.6f);
-        RectF sr = pr; sr.Inflate(e, e); sr.Offset(-S(1), S(1.5f));
+        RectF sr = pr; sr.Inflate(e, e);
+        sr.Offset(IsColumn(gCfg.edge) ? -S(1) * OutSign(gCfg.edge) : 0.f, S(1.5f));   // falls down and away from the screen edge
         GraphicsPath p(FillModeAlternate);
         AddRound(p, sr, rad + e);
         AddRound(p, pr, rad);
@@ -1234,56 +1381,92 @@ static void DrawPanelFrame(Graphics& g, const RectF& pr, float rad) {
     g.DrawPath(&pIn, &pi);
 }
 
+// Shows the painted layer at its current slide position. Between two screens the part that has slid past the edge
+// is cut off, otherwise the dock would travel across the neighbouring screen.
+static void PresentDock() {
+    POINT by = SlideBy();
+    RECT at = gLayerScr;
+    OffsetRect(&at, by.x, by.y);
+    RECT part = { 0, 0, Width(at), Height(at) };
+    if (gScreens[gCur].inner) {
+        int past = -DepthOf(at, gMon, gCfg.edge);
+        if (past > 0) { Grow(part, gCfg.edge, -past); Grow(at, gCfg.edge, -past); }
+    }
+    gDockSurf.Present(gDock, at.left, at.top, part);
+}
+
 static void RenderDock() {
     if (gItems.empty()) return;
-    gDockSurf.Ensure(gLayerW, gLayerH);
+    int lw = Width(gLayerScr), lh = Height(gLayerScr);
+    gDockSurf.Ensure(lw, lh);
     {
-        Bitmap bm(gLayerW, gLayerH, gLayerW * 4, PixelFormat32bppPARGB, gDockSurf.bits);
+        Bitmap bm(lw, lh, lw * 4, PixelFormat32bppPARGB, gDockSurf.bits);
         Graphics g(&bm);
         gTextSurf = &gDockSurf;
         g.Clear(Color(0, 0, 0, 0));
         Prep(g);
-        float px = PanelX(), py = gOver;
+        PointF panel = PanelOrigin();
         // nearly invisible fill so the panel and the gap to the screen edge receive the mouse
         SolidBrush hit(Color(1, 0, 0, 0));
-        g.FillRectangle(&hit, px - S(6), py - S(6), gLayerW - px + S(6), gPanelH + S(12));
-        DrawPanelFrame(g, RectF(px, py, gPanelW, gPanelH), PanelRadius());
+        RECT hr = { (LONG)panel.X, (LONG)panel.Y, (LONG)(panel.X + gPanelW), (LONG)(panel.Y + gPanelH) };
+        InflateRect(&hr, (int)S(6), (int)S(6));
+        Side(hr, gCfg.edge) = Side(RECT{ 0, 0, lw, lh }, gCfg.edge);
+        g.FillRectangle(&hit, (INT)hr.left, (INT)hr.top, Width(hr), Height(hr));
+        DrawPanelFrame(g, RectF(panel.X, panel.Y, gPanelW, gPanelH), PanelRadius());
         int c0 = -1, c1 = -1;
         for (int i = 0; i < (int)gItems.size(); i++) if (IsCtl(gItems[i].kind)) { if (c0 < 0) c0 = i; c1 = i; }
         if (c0 >= 0) {
-            float top = py + gItems[c0].top - S(4), bottom = py + gItems[c1].top + gItems[c1].h + S(4);
-            FillRound(g, TileColor(), RectF(px + gPad, top, gIcon, bottom - top), S(12));
+            PointF a = ItemCentre(gItems[c0], panel), b = ItemCentre(gItems[c1], panel);
+            float len = gItems[c1].pos + gItems[c1].len - gItems[c0].pos;
+            PointF mid = IsColumn(gCfg.edge) ? PointF(a.X, panel.Y + gItems[c0].pos + len / 2) : PointF(panel.X + gItems[c0].pos + len / 2, b.Y);
+            FillRound(g, TileColor(), AlignedBox(mid, len + S(8), gIcon), S(12));
         }
-        for (int i = 0; i < (int)gItems.size(); i++) if (i != gHover) DrawItem(g, i, px, py);
-        if (gHover >= 0 && gHover < (int)gItems.size()) DrawItem(g, gHover, px, py);   // the magnified one on top
+        for (int i = 0; i < (int)gItems.size(); i++) if (i != gHover) DrawItem(g, i, panel);
+        if (gHover >= 0 && gHover < (int)gItems.size()) DrawItem(g, gHover, panel);   // the magnified one on top
         if (gHover >= 0 && gHover < (int)gItems.size() && !gMenuOpen && !(gPopKind && gPopKey == gItems[gHover].key))
-            DrawLabel(g, gHover, px, py);
+            DrawLabel(g, gHover, panel);
         g.Flush(FlushIntentionSync);
         gTextSurf = nullptr;
     }
-    gDockSurf.Present(gDock, gMon.right - gLayerW + SlideDx(), gPanelScr.top - (int)gOver);
+    PresentDock();
 }
 
 static void PlaceDock() {
-    int dx = SlideDx();
+    POINT by = SlideBy();
+    RECT glass = gPanelScr;
+    OffsetRect(&glass, by.x, by.y);
+    if (gScreens[gCur].inner) {   // cut off at the edge, see PresentDock
+        int past = -DepthOf(glass, gMon, gCfg.edge), depth = IsColumn(gCfg.edge) ? Width(glass) : Height(glass);
+        if (past > 0) Grow(glass, gCfg.edge, -std::min(past, depth));
+        if (gDockSurf.w == Width(gLayerScr) && gDockSurf.h == Height(gLayerScr)) PresentDock(); else RenderDock();
+        SetWindowPos(gDock, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE);
+        SetWindowPos(gDockGlass, gDock, glass.left, glass.top, Width(glass), Height(glass), SWP_NOACTIVATE);
+        return;
+    }
     HDWP d = BeginDeferWindowPos(2);
-    d = DeferWindowPos(d, gDock, HWND_TOPMOST, gMon.right - gLayerW + dx, gPanelScr.top - (int)gOver, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-    d = DeferWindowPos(d, gDockGlass, gDock, gPanelScr.left + dx, gPanelScr.top, (int)gPanelW, (int)gPanelH, SWP_NOACTIVATE);
+    d = DeferWindowPos(d, gDock, HWND_TOPMOST, gLayerScr.left + by.x, gLayerScr.top + by.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+    d = DeferWindowPos(d, gDockGlass, gDock, glass.left, glass.top, Width(glass), Height(glass), SWP_NOACTIVATE);
     EndDeferWindowPos(d);
 }
 
-static int HitItem(float lx, float ly) {
-    float px = PanelX(), py = gOver;
-    if (lx < px - S(10)) return -1;
-    for (int i = 0; i < (int)gItems.size(); i++) {
-        const Item& it = gItems[i];
-        if (ly >= py + it.hitTop && ly < py + it.hitBottom) return it.kind == KSep ? -1 : i;
-    }
+static int HitScreen(int x, int y) {
+    POINT by = SlideBy();
+    RECT r = gPanelScr;
+    OffsetRect(&r, by.x, by.y);
+    POINT pt = { x, y };
+    RECT zone = r;   // a little slack towards the screen, and all the way to the edge
+    Grow(zone, Opposite(gCfg.edge), (int)S(10));
+    Grow(zone, gCfg.edge, (int)gMargin);
+    if (!PtInRect(&zone, pt)) return -1;
+    float at = (float)((IsColumn(gCfg.edge) ? y : x) - AlongStart(r, gCfg.edge));
+    for (int i = 0; i < (int)gItems.size(); i++)
+        if (at >= gItems[i].hit0 && at < gItems[i].hit1) return gItems[i].kind == KSep ? -1 : i;
     return -1;
 }
-static int HitScreen(int x, int y) {
-    RECT wr; GetWindowRect(gDock, &wr);
-    return HitItem((float)(x - wr.left), (float)(y - wr.top));
+static int HitMouse(HWND h, LPARAM l) {   // for messages with client coordinates
+    POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+    ClientToScreen(h, &pt);
+    return HitScreen(pt.x, pt.y);
 }
 
 // ------------------------------------------------------------------ popups
@@ -1589,16 +1772,12 @@ static void RenderPopup() {
 }
 
 static void ShowPopupAt(int itemIndex) {
-    const Item& it = gItems[itemIndex];
     int w = (int)gPopW, h = (int)gPopH;
-    float cy = gPanelScr.top + it.top + it.h / 2;
-    int x = gPanelScr.left - (int)S(12) - w;
-    int y = std::clamp((int)lroundf(cy - h / 2.f), (int)(gMon.top + S(8)), std::max((int)(gMon.top + S(8)), (int)(gMon.bottom - S(8)) - h));
-    gPopRect = { x, y, x + w, y + h };
+    gPopRect = BoxBeside(gPanelScr, gCfg.edge, (int)S(12), w, h, ItemMidOnScreen(gItems[itemIndex]), gMon, (int)S(8));
     RenderPopup();
     HDWP d = BeginDeferWindowPos(2);
     d = DeferWindowPos(d, gPop, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    d = DeferWindowPos(d, gPopGlass, gPop, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    d = DeferWindowPos(d, gPopGlass, gPop, gPopRect.left, gPopRect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     EndDeferWindowPos(d);
     for (auto& r : gPopRows) {
         if (!r.th) continue;
@@ -1625,8 +1804,10 @@ static void OpenPreview(int i, bool force = false) {
     ClosePopup();
     gPopKind = 1; gPopKey = it.key; gPopHover = -1;
     Bitmap* icon = it.iconSrc.empty() ? it.fallback : CachedIcon(it.iconSrc, (int)R(S(16)));
-    float pad = S(8), cardW = S(250), titleH = S(30), maxTh = S(140), gap = S(6), maxH = (gMon.bottom - gMon.top) - S(40);
-    float y = pad;
+    float pad = S(8), cardW = S(250), titleH = S(30), maxTh = S(140), gap = S(6);
+    // the cards run the same way as the dock: stacked beside a column, side by side over a row
+    const bool column = IsColumn(gCfg.edge);
+    float maxLen = AlongLength(gMon, gCfg.edge) - S(40), at = pad, rowH = 0;
     for (HWND h : it.wins) {
         PopRow r; r.h = h; r.icon = icon;
         wchar_t t[256] = {};
@@ -1641,16 +1822,20 @@ static void OpenPreview(int i, bool force = false) {
                 if (thH > maxTh) { thH = maxTh; thW = thH * ar; }
             }
         } else r.th = nullptr;
-        float cardH = titleH + thH + S(8);
-        if (y + cardH + pad > maxH && !gPopRows.empty()) { if (r.th) DwmUnregisterThumbnail(r.th); break; }
-        r.rc = RectF(pad, y, cardW, cardH);
-        r.thumb = RectF(R(pad + (cardW - thW) / 2), R(y + titleH), R(thW), R(thH));
-        r.close = RectF(pad + cardW - S(30), y + S(3), S(26), S(24));
-        y += cardH + gap;
+        float cardH = titleH + thH + S(8), step = column ? cardH : cardW;
+        if (at + step + pad > maxLen && !gPopRows.empty()) { if (r.th) DwmUnregisterThumbnail(r.th); break; }
+        float x = column ? pad : at, y = column ? at : pad;
+        r.rc = RectF(x, y, cardW, cardH);
+        r.thumb = RectF(R(x + (cardW - thW) / 2), R(y + titleH), R(thW), R(thH));
+        r.close = RectF(x + cardW - S(30), y + S(3), S(26), S(24));
+        at += step + gap;
+        rowH = std::max(rowH, cardH);
         gPopRows.push_back(r);
     }
-    gPopW = R(cardW + 2 * pad);
-    gPopH = R(y - gap + pad);
+    if (!column) for (auto& r : gPopRows) { r.thumb.Y = R(r.thumb.Y + (rowH - r.rc.Height) / 2); r.rc.Height = rowH; }   // one height per row
+    float len = at - gap + pad;
+    gPopW = R(column ? cardW + 2 * pad : len);
+    gPopH = R(column ? len : rowH + 2 * pad);
     ShowPopupAt(i);
 }
 
@@ -1758,12 +1943,28 @@ static LRESULT CALLBACK NotchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 static void UpdateNotch() {
     if (gVisible || gAttention.empty() || !gNotchPending) { HideNotch(); return; }
+    SelectScreen(CursorScreen());   // where the user is
     RebuildModel();
     const Item* hit = nullptr;
     for (auto& it : gItems) if (it.attention) { hit = &it; break; }
     if (!hit) { ShowWindow(gNotch, SW_HIDE); return; }
-    int w = (int)S(12), h = (int)S(44);
+    const Edge e = gCfg.edge;
+    int depth = (int)S(12), len = (int)S(44);
+    RECT at = BoxAtEdge(gMon, e, 0, depth, len);
+    int shift = ItemMidOnScreen(*hit) - (AlongStart(at, e) + len / 2);
+    OffsetRect(&at, IsColumn(e) ? 0 : shift, IsColumn(e) ? shift : 0);
+    int w = Width(at), h = Height(at);
     gNotchSurf.Ensure(w, h);
+    // a bar growing out of the screen edge; its far end runs past the edge so only the inner corners look round
+    auto bar = [&](float deep, float inset, float past) {
+        float a = len - 2 * inset;
+        switch (e) {
+        case Edge::Right: return RectF(w - deep, inset, deep + past, a);
+        case Edge::Left: return RectF(-past, inset, deep + past, a);
+        case Edge::Top: return RectF(inset, -past, a, deep + past);
+        default: return RectF(inset, h - deep, a, deep + past);
+        }
+    };
     {
         Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gNotchSurf.bits);
         Graphics g(&bm);
@@ -1772,11 +1973,11 @@ static void UpdateNotch() {
         for (int k = 3; k >= 1; k--) {
             SolidBrush gl(Color((BYTE)(40 * (4 - k)), 255, 150, 40));
             float ww = S(5) + k * S(2.2f);
-            FillRound(g, &gl, RectF(w - ww, S(2) + k * S(1.5f), ww + S(6), h - S(4) - k * S(3)), ww / 2);
+            FillRound(g, &gl, bar(ww, S(2) + k * S(1.5f), S(6)), ww / 2);
         }
-        FillRound(g, Color(255, 255, 165, 55), RectF(w - S(5.5f), S(6), S(11), h - S(12)), S(2.5f));
+        FillRound(g, Color(255, 255, 165, 55), bar(S(5.5f), S(6), S(5.5f)), S(2.5f));
     }
-    gNotchPos = { gMon.right - w, (int)lroundf(gPanelScr.top + hit->top + hit->h / 2 - h / 2.f) };
+    gNotchPos = { at.left, at.top };
     gNotchSurf.Present(gNotch, gNotchPos.x, gNotchPos.y, 0);
     SetWindowPos(gNotch, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     gNotchStart = Now();
@@ -1785,6 +1986,20 @@ static void UpdateNotch() {
 
 // ------------------------------------------------------------------ show / hide / animation
 static bool ShellFlyoutFocused();
+static void TakeDown() {   // the dock is off screen: stop everything that only runs while it is out
+    ClosePopup();
+    ShowWindow(gDock, SW_HIDE);
+    ShowWindow(gDockGlass, SW_HIDE);
+    gVisible = false;
+    gSlide = gSlideTarget = 0;
+    gHover = gPressed = -1;
+    KillTimer(gDock, T_HIDECHECK);
+    KillTimer(gDock, T_TICK);
+    KillTimer(gDock, T_HOVERPOP);
+    gFrameOn = false;
+    for (auto& it : gItems) it.zoom = 1;
+    gDockSurf.Free();   // ~2 MB we don't need while hidden
+}
 // Frames are paced by DwmFlush in the message loop (one per display refresh) and only while something moves.
 static void Frame() {
     double now = Now();
@@ -1795,14 +2010,7 @@ static void Frame() {
         float step = dt / (gSlideTarget > gSlide ? 0.26f : gFastHide ? 0.1f : 0.2f);
         gSlide = gSlideTarget > gSlide ? std::min(1.f, gSlide + step) : std::max(0.f, gSlide - step);
         if (gSlide == 0 && gSlideTarget == 0) {
-            ShowWindow(gDock, SW_HIDE);
-            ShowWindow(gDockGlass, SW_HIDE);
-            gVisible = false;
-            KillTimer(gDock, T_HIDECHECK);
-            KillTimer(gDock, T_TICK);
-            gFrameOn = false;
-            for (auto& it : gItems) it.zoom = 1;
-            gDockSurf.Free();   // ~2 MB we don't need while hidden
+            TakeDown();
             UpdateNotch();
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   // give idle pages back to Windows
             return;
@@ -1833,8 +2041,9 @@ static void Kick() {
     if (!gFrameOn) { gFrameOn = true; gLastFrame = Now(); }
 }
 
-static void Show(bool sticky = false) {
+static void Show(int screen, bool sticky = false) {
     KillTimer(gDock, T_SHOW);
+    if (gVisible && screen != gCur) TakeDown();   // it was out on another screen
     gShowPending = false;
     gSticky = sticky;
     gByStart = gStartFocused = gFastHide = false;
@@ -1845,6 +2054,7 @@ static void Show(bool sticky = false) {
     RadioStart();
     FreshStatus();
     RefreshTrash();
+    SelectScreen(screen);
     RebuildModel();
     gSlide = 0; gSlideTarget = 1;
     RenderDock();
@@ -1868,8 +2078,8 @@ static void Hide(bool fast = false) {
     Kick();
 }
 
-// 0 = no, 1 = a fullscreen window (video, F11 browser, borderless game), 2 = exclusive fullscreen or presenting
-static int FullscreenLevel() {
+// 0 = no, 1 = a fullscreen window (video, F11 browser, borderless game) on that screen, 2 = exclusive fullscreen or presenting
+static int FullscreenLevel(HMONITOR screen) {
     // Not QUNS_BUSY: Windows also reports it for any maximised frameless app (Discord, VS Code...)
     QUERY_USER_NOTIFICATION_STATE st;
     if (SUCCEEDED(SHQueryUserNotificationState(&st)) && (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE)) return 2;
@@ -1881,17 +2091,22 @@ static int FullscreenLevel() {
     if ((GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return 0;
     RECT r; GetWindowRect(fg, &r);
     MONITORINFO mi = { sizeof mi };
-    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi);
+    HMONITOR on = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (on != screen) return 0;
+    GetMonitorInfoW(on, &mi);
     return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom ? 1 : 0;
 }
 
-static void OnEdgeHover() {
-    if ((gVisible && gSlideTarget == 1) || gShowPending) return;
-    int fs = FullscreenLevel();
+static bool DockOutOn(int screen) { return gVisible && gSlideTarget == 1 && gCur == screen; }
+static void OnEdgeHover(int screen) {
+    if (screen >= (int)gScreens.size() || DockOutOn(screen) || (gShowPending && gShowScreen == screen) || gMenuOpen) return;
+    int fs = FullscreenLevel(gScreens[screen].mon);
     if (fs == 2) return;
     int delay = fs ? std::max(gCfg.showDelay, 650) : gCfg.showDelay;   // like macOS: in fullscreen apps you push a little longer
-    if (delay <= 0) { Show(); return; }
+    if (gScreens[screen].inner) delay = std::max(delay, 150);   // the pointer also crosses here on its way to the next screen
+    if (delay <= 0) { Show(screen); return; }
     gShowPending = true;
+    gShowScreen = screen;
     SetTimer(gDock, T_SHOW, delay, nullptr);
 }
 
@@ -1899,7 +2114,9 @@ static void HideCheck() {
     POINT pt; GetCursorPos(&pt);
     double now = Now();
     RECT z = gPanelScr;
-    z.left -= (LONG)S(14); z.right = gMon.right; z.top -= (LONG)S(10); z.bottom += (LONG)S(10);
+    Grow(z, Opposite(gCfg.edge), (int)S(14));
+    Side(z, gCfg.edge) = Side(gMon, gCfg.edge);
+    GrowAlong(z, gCfg.edge, (int)S(10));
     bool in = PtInRect(&z, pt) || (gPopKind && PtInRect(&gPopRect, pt));
     if (in) gEntered = true;
     bool fly = ShellFlyoutFocused();
@@ -2008,39 +2225,48 @@ static void MovePin(int pin, int dir) {
 
 // ------------------------------------------------------------------ the Windows taskbar and the work area
 static HWINEVENTHOOK gTbHook;
-static RECT gWorkOrig;
-static bool gWorkChanged;
+static vector<RECT> gWorkOrig;   // the work areas we replaced, one per screen
 static ULONGLONG gWorkFixAt[4];
 
+// Hides only the taskbars the dock stands in for: with "Show on every screen" off, other screens keep theirs.
 static void ShowTray(bool hide) {
     for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"Shell_TrayWnd", nullptr));)
         if (h != TrayHostWindow()) ShowWindow(h, hide ? SW_HIDE : SW_SHOWNA);
-    for (HWND s = nullptr; (s = FindWindowExW(nullptr, s, L"Shell_SecondaryTrayWnd", nullptr));) ShowWindow(s, hide ? SW_HIDE : SW_SHOWNA);
+    bool hide2 = hide && gCfg.allScreens;
+    for (HWND s = nullptr; (s = FindWindowExW(nullptr, s, L"Shell_SecondaryTrayWnd", nullptr));) ShowWindow(s, hide2 ? SW_HIDE : SW_SHOWNA);
 }
 // With the hidden taskbar still reserving its strip, maximised windows would stop short of the edge.
 static void ApplyWorkArea() {
     if (!gCfg.hideTaskbar) return;
-    RECT cur;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur, 0);
-    if (EqualRect(&cur, &gMon)) return;
+    vector<MONITORINFO> fix;
+    for (const Screen& s : gScreens) {
+        MONITORINFO mi = { sizeof mi };
+        if (GetMonitorInfoW(s.mon, &mi) && !EqualRect(&mi.rcWork, &mi.rcMonitor)) fix.push_back(mi);
+    }
+    if (fix.empty()) return;
     ULONGLONG now = GetTickCount64();
     if (now - gWorkFixAt[0] < 20000) { SetTimer(gDock, T_WORKAREA, 20000, nullptr); return; }   // Explorer keeps resetting it: back off, retry later
     memmove(gWorkFixAt, gWorkFixAt + 1, sizeof gWorkFixAt - sizeof gWorkFixAt[0]);
     gWorkFixAt[3] = now;
-    if (!gWorkChanged) { gWorkOrig = cur; gWorkChanged = true; }
-    // uiParam TRUE resizes maximised windows. No SPIF_SENDCHANGE: that broadcast makes Explorer put its strip right back.
-    SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &gMon, 0);
+    for (MONITORINFO& mi : fix) {
+        RECT both;
+        bool known = std::any_of(gWorkOrig.begin(), gWorkOrig.end(), [&](const RECT& o) { return IntersectRect(&both, &o, &mi.rcMonitor); });
+        if (!known) gWorkOrig.push_back(mi.rcWork);
+        // Windows applies it to the screen the rectangle lies on. uiParam TRUE resizes maximised windows.
+        // No SPIF_SENDCHANGE: that broadcast makes Explorer put its strip right back.
+        SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &mi.rcMonitor, 0);
+    }
 }
 static void RestoreWorkArea() {
-    if (!gWorkChanged) return;
-    gWorkChanged = false;
-    SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &gWorkOrig, SPIF_SENDCHANGE);
+    vector<RECT> orig;
+    orig.swap(gWorkOrig);
+    for (RECT& r : orig) SystemParametersInfoW(SPI_SETWORKAREA, TRUE, &r, SPIF_SENDCHANGE);
 }
 static void CALLBACK TbEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idChild, DWORD, DWORD) {
     if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !gCfg.hideTaskbar || h == TrayHostWindow()) return;
     wchar_t c[40];
     GetClassNameW(h, c, 40);
-    if (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd")) PostMessageW(gDock, WM_APP_HIDETB, 0, 0);
+    if (!wcscmp(c, L"Shell_TrayWnd") || (gCfg.allScreens && !wcscmp(c, L"Shell_SecondaryTrayWnd"))) PostMessageW(gDock, WM_APP_HIDETB, 0, 0);
 }
 static void ApplyTaskbar() {
     if (gTbHook) { UnhookWinEvent(gTbHook); gTbHook = nullptr; }
@@ -2054,11 +2280,12 @@ static void ApplyTaskbar() {
     ApplyWorkArea();
 }
 // Windows places Start, Search, the notification centre and Quick Settings next to the (hidden) taskbar strip,
-// which is narrower than the dock, so they open under its edge. While the dock is shown, slide them left by the
-// difference, so they keep the gap from the dock that Windows gives them from the taskbar. Start is drawn inside
-// a window as wide as the screen, so the test is where a window's right edge sits, not its size. Windows doesn't
-// always re-place a flyout on the next open, so only windows still at Windows' own spot (within dx/2 of the
-// taskbar) move: repeated opens and Glide restarts can't walk them further left.
+// which is narrower than the dock, so they open under it. While the dock is shown, slide them away from its edge by
+// the difference, so they keep the gap from the dock that Windows gives them from the taskbar. Start is drawn inside
+// a window as wide as the screen, so the test is where a window's side sits, not its size. Windows doesn't always
+// re-place a flyout on the next open, so only windows still at Windows' own spot (within half the difference) move:
+// repeated opens and Glide restarts can't walk them further. When the taskbar is on another edge than the dock,
+// only a notification or Quick Settings panel that really lands on the dock is moved.
 // Start and Search (the Win key, Win+S) also bring the hidden dock out, as they would the taskbar, and the dock
 // stays while a shell flyout has focus. So the hooks stay on while the dock is hidden; they only wake on OS events.
 static HWINEVENTHOOK gFlyHooks[3];
@@ -2078,6 +2305,18 @@ static bool ShellFlyoutFocused() {
     HWND fg = GetForegroundWindow();
     return fg && GetWindowThreadProcessId(fg, &pid) && ShellFlyoutHost(pid);
 }
+// The taskbar on a screen and the edge it sits on. A hidden taskbar keeps its rect; the work area can't be trusted,
+// since Glide resets it to the whole screen.
+static bool TaskbarOn(const Screen& s, RECT& tb, Edge& e) {
+    auto here = [&](HWND h) { return h && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == s.mon && GetWindowRect(h, &tb); };
+    bool found = here(ExplorerTrayWindow());
+    for (HWND h = nullptr; !found && (h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr));) found = here(h);
+    if (!found) return false;
+    bool column = Height(tb) > Width(tb);
+    bool far_ = column ? tb.left + tb.right > s.rc.left + s.rc.right : tb.top + tb.bottom > s.rc.top + s.rc.bottom;
+    e = column ? (far_ ? Edge::Right : Edge::Left) : (far_ ? Edge::Bottom : Edge::Top);
+    return true;
+}
 static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idChild, DWORD, DWORD) {
     if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h) return;
     DWORD pid = 0;
@@ -2086,15 +2325,27 @@ static void CALLBACK FlyEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idC
     if (!host) return;
     RECT r;
     if (!GetWindowRect(h, &r)) return;
-    // the (hidden) taskbar keeps its rect; the work area can't be trusted, since Glide resets it to the whole screen
-    HWND tb = ExplorerTrayWindow();
-    RECT t;
-    if (!tb || !GetWindowRect(tb, &t) || t.left < (gMon.left + gMon.right) / 2) return;   // taskbar not on the right
-    LONG dx = t.left - gPanelScr.left;
-    if (dx <= 0 || r.right > t.left) return;   // reaches the screen edge
-    if (host == 2 && !(gVisible && gSlideTarget == 1) && FullscreenLevel() < 2) { Show(); gByStart = true; }
-    if (!gVisible || r.right <= t.left - dx / 2) return;   // already moved
-    SetWindowPos(h, nullptr, r.left - dx, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int on = ScreenOf(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST));
+    if (on < 0) return;   // that screen has its own taskbar
+    const Screen& scr = gScreens[on];
+    RECT tb;
+    Edge te = gCfg.edge;
+    bool hasBar = TaskbarOn(scr, tb, te);
+    int barDepth = hasBar ? DepthOf(tb, scr.rc, te) + (IsColumn(te) ? Width(tb) : Height(tb)) : 0;
+    // a window that also covers the taskbar is not a flyout Windows placed beside it
+    if (hasBar && DepthOf(r, scr.rc, te) < barDepth) return;
+    if (host == 2 && !DockOutOn(on) && FullscreenLevel(scr.mon) < 2) { Show(on); gByStart = true; }
+    if (!gVisible || gCur != on) return;
+    const Edge e = gCfg.edge;
+    bool beside = hasBar && te == e;
+    RECT both;
+    if (!beside && (host == 2 || !IntersectRect(&both, &r, &gPanelScr))) return;
+    int from = beside ? barDepth : 0;   // where Windows measured from
+    int dx = (int)gMargin + (IsColumn(e) ? Width(gPanelScr) : Height(gPanelScr)) - from;   // how much deeper the dock reaches
+    int gap = DepthOf(r, scr.rc, e) - from;
+    if (dx <= 0 || gap < 0 || gap >= dx / 2) return;   // covered by the taskbar already, or already moved
+    int by = -OutSign(e) * dx;
+    SetWindowPos(h, nullptr, r.left + (IsColumn(e) ? by : 0), r.top + (IsColumn(e) ? 0 : by), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 // Focus moved (Start or Search closing): if they brought the dock out, check now instead of on the next 100 ms tick.
 static void CALLBACK FgEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
@@ -2141,7 +2392,7 @@ static void EnsureStartMenuEntry() {
             wstring dir = exe.substr(0, exe.find_last_of(L'\\'));
             sl->SetPath(exe.c_str());
             sl->SetWorkingDirectory(dir.c_str());
-            sl->SetDescription(L"Glide \u2014 the dock that glides in from the right edge");
+            sl->SetDescription(L"Glide \u2014 the dock that glides in from the edge of your screen");
             pf->Save(lnk.c_str(), TRUE);
         }
         pf->Release();
@@ -2194,11 +2445,11 @@ static vector<wstring> RecentDocs(const wstring& aumid) {
 enum {
     C_OPEN = 1, C_NEW, C_ADMIN, C_PIN, C_UNPIN, C_UP, C_DOWN, C_LOCATION, C_CLOSE, C_EMPTYBIN, C_WINX, C_TASKMGR, C_SETTINGS,
     C_DATETIME, C_SOUND, C_NETWORK, C_BLUETOOTH, C_SHOWFILE, C_TASKBARSET, C_KILL,
-    C_ZOOM = 40, C_PREVIEWS, C_HIDETB, C_AUTOSTART, C_THEME0, C_THEME1, C_THEME2, C_SIZE_S, C_SIZE_M, C_SIZE_L, C_EDIT, C_RELOAD, C_QUIT,
+    C_ZOOM = 40, C_PREVIEWS, C_HIDETB, C_AUTOSTART, C_THEME0, C_THEME1, C_THEME2, C_SIZE_S, C_SIZE_M, C_SIZE_L, C_EDIT, C_RELOAD, C_QUIT, C_ALLSCREENS,
+    C_EDGE0 = 80,   // + Edge
     C_RECENT_BASE = 100
 };
 
-static void UpdateMetrics();
 static void ReloadAll();
 
 // The menus are ordinary Win32 popup menus (keyboard, submenus and dismissal come for free) with owner-drawn
@@ -2382,14 +2633,18 @@ static int RunMenu(HMENU m) {
     RenderDock();
     HWND prev = MenuTakeFocus();
     // open clear of the dock with the same gap as its popups, never under it; Windows flips it to stay on screen
+    const Edge e = gCfg.edge, in = Opposite(e);
     TPMPARAMS tp = { sizeof tp };
     tp.rcExclude = gPanelScr;
-    tp.rcExclude.left -= (LONG)S(12);
-    pt.x = std::min(pt.x, tp.rcExclude.left);
+    Grow(tp.rcExclude, in, (int)S(12));
+    LONG& at = IsColumn(e) ? pt.x : pt.y;
+    at = OutSign(in) > 0 ? std::max(at, Side(tp.rcExclude, in)) : std::min(at, Side(tp.rcExclude, in));
+    UINT align = e == Edge::Right ? TPM_RIGHTALIGN : e == Edge::Bottom ? TPM_BOTTOMALIGN : 0;   // 0: right of and below the point
+    align |= IsColumn(e) ? TPM_HORIZONTAL : TPM_VERTICAL;
     HHOOK hook = SetWindowsHookExW(WH_CBT, MenuWndHook, nullptr, GetCurrentThreadId());
     HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, MenuFgEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HHOOK mouse = GetForegroundWindow() == gDock ? nullptr : SetWindowsHookExW(WH_MOUSE_LL, MenuMouseHook, gInst, 0);
-    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_HORIZONTAL, pt.x, pt.y, gDock, &tp);
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, gDock, &tp);
     if (mouse) UnhookWindowsHookEx(mouse);
     if (fgHook) UnhookWinEvent(fgHook);
     if (hook) UnhookWindowsHookEx(hook);
@@ -2406,7 +2661,9 @@ static int RunMenu(HMENU m) {
 }
 
 static void AppendSettings(HMENU s) {
-    HMENU theme = CreatePopupMenu(), size = CreatePopupMenu();
+    HMENU theme = CreatePopupMenu(), size = CreatePopupMenu(), edge = CreatePopupMenu();
+    for (Edge e : { Edge::Left, Edge::Right, Edge::Top, Edge::Bottom })
+        AppendMenuW(edge, MF_STRING | (gCfg.edge == e ? MF_CHECKED : 0), C_EDGE0 + (int)e, kEdgeNames[(int)e]);
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 0 ? MF_CHECKED : 0), C_THEME0, L"Follow Windows");
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 1 ? MF_CHECKED : 0), C_THEME1, L"Dark");
     AppendMenuW(theme, MF_STRING | (gCfg.theme == 2 ? MF_CHECKED : 0), C_THEME2, L"Light");
@@ -2416,7 +2673,9 @@ static void AppendSettings(HMENU s) {
     AppendMenuW(s, MF_STRING | (gCfg.hoverZoom > 100 ? MF_CHECKED : 0), C_ZOOM, L"Magnify on hover");
     AppendMenuW(s, MF_STRING | (gCfg.previews ? MF_CHECKED : 0), C_PREVIEWS, L"Window previews on hover");
     AppendMenuW(s, MF_STRING | (gCfg.hideTaskbar ? MF_CHECKED : 0), C_HIDETB, L"Hide the Windows taskbar");
+    AppendMenuW(s, MF_STRING | (gCfg.allScreens ? MF_CHECKED : 0), C_ALLSCREENS, L"Show on every screen");
     AppendMenuW(s, MF_STRING | (AutoStartOn() ? MF_CHECKED : 0), C_AUTOSTART, L"Start with Windows");
+    AppendMenuW(s, MF_POPUP, (UINT_PTR)edge, L"Position");
     AppendMenuW(s, MF_POPUP, (UINT_PTR)theme, L"Theme");
     AppendMenuW(s, MF_POPUP, (UINT_PTR)size, L"Icon size");
     AppendMenuW(s, MF_SEPARATOR, 0, nullptr);
@@ -2432,23 +2691,48 @@ static void AppendGlideMenu(HMENU m) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)s, L"Glide");
 }
 
+// Switches to changed settings, redoing only what they affect.
+static void UseConfig(const Config& next) {
+    bool screens = next.allScreens != gCfg.allScreens, taskbar = screens || next.hideTaskbar != gCfg.hideTaskbar;
+    bool moved = screens || next.edge != gCfg.edge;
+    if (screens) { ShowTray(false); RestoreWorkArea(); }   // put every taskbar back, then hide the ones the dock now stands in for
+    if (moved) TakeDown();   // from its old place, before anything is measured for the new one
+    gCfg = next;
+    ReloadAll();
+    if (taskbar) ApplyTaskbar();
+    if (moved) {
+        gPeekUntil = Now() + 1.5;   // the pointer is still at the old place: stay long enough to be seen at the new one
+        Show(gCur);
+    }
+}
+
 static bool HandleSettings(int cmd) {
+    Config next = gCfg;
     switch (cmd) {
-    case C_ZOOM: gCfg.hoverZoom = gCfg.hoverZoom > 100 ? 100 : 116; break;
-    case C_PREVIEWS: gCfg.previews = !gCfg.previews; break;
-    case C_HIDETB: gCfg.hideTaskbar = !gCfg.hideTaskbar; SaveConfig(); ApplyTaskbar(); return true;
+    case C_ZOOM: next.hoverZoom = next.hoverZoom > 100 ? 100 : 116; break;
+    case C_PREVIEWS: next.previews = !next.previews; break;
+    case C_HIDETB: next.hideTaskbar = !next.hideTaskbar; break;
+    case C_ALLSCREENS: next.allScreens = !next.allScreens; break;
+    case C_EDGE0: case C_EDGE0 + 1: case C_EDGE0 + 2: case C_EDGE0 + 3: next.edge = (Edge)(cmd - C_EDGE0); break;
     case C_AUTOSTART: SetAutoStart(!AutoStartOn()); return true;
-    case C_THEME0: case C_THEME1: case C_THEME2: gCfg.theme = cmd - C_THEME0; SaveConfig(); ReloadAll(); return true;
+    case C_THEME0: case C_THEME1: case C_THEME2: next.theme = cmd - C_THEME0; break;
     case C_SIZE_S: case C_SIZE_M: case C_SIZE_L:
-        gCfg.iconSize = cmd == C_SIZE_S ? 36 : cmd == C_SIZE_M ? 44 : 56;   // even ~25% steps: 32 felt tiny and 48 already felt large
+        next.iconSize = cmd == C_SIZE_S ? 36 : cmd == C_SIZE_M ? 44 : 56;   // even ~25% steps: 32 felt tiny and 48 already felt large
         break;
     case C_EDIT: Open(L"notepad.exe", (L"\"" + gCfgPath + L"\"").c_str()); return true;
-    case C_RELOAD: LoadConfig(); ReloadAll(); return true;
+    case C_RELOAD: {
+        Config old = gCfg;
+        LoadConfig();
+        next = gCfg;
+        gCfg = old;
+        UseConfig(next);
+        return true;
+    }
     case C_QUIT: DestroyWindow(gDock); return true;
     default: return false;
     }
+    UseConfig(next);
     SaveConfig();
-    ReloadAll();
     return true;
 }
 
@@ -2551,8 +2835,8 @@ static void ContextMenu(int i) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (it.pin >= 0) {
             AppendMenuW(m, MF_STRING, C_UNPIN, L"Remove from dock");
-            AppendMenuW(m, MF_STRING, C_UP, L"Move up");
-            AppendMenuW(m, MF_STRING, C_DOWN, L"Move down");
+            AppendMenuW(m, MF_STRING, C_UP, IsColumn(gCfg.edge) ? L"Move up" : L"Move left");
+            AppendMenuW(m, MF_STRING, C_DOWN, IsColumn(gCfg.edge) ? L"Move down" : L"Move right");
         } else if (!it.launch.empty()) AppendMenuW(m, MF_STRING, C_PIN, L"Keep in dock");
         if (fileLaunch || !it.exe.empty()) AppendMenuW(m, MF_STRING, C_LOCATION, L"Open file location");
         if (!it.wins.empty()) {
@@ -2569,8 +2853,8 @@ static void ContextMenu(int i) {
         AppendMenuW(m, MF_STRING, C_OPEN, L"Open folder");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, C_UNPIN, L"Remove from dock");
-        AppendMenuW(m, MF_STRING, C_UP, L"Move up");
-        AppendMenuW(m, MF_STRING, C_DOWN, L"Move down");
+        AppendMenuW(m, MF_STRING, C_UP, IsColumn(gCfg.edge) ? L"Move up" : L"Move left");
+        AppendMenuW(m, MF_STRING, C_DOWN, IsColumn(gCfg.edge) ? L"Move down" : L"Move right");
         break;
     case KTrash:
         AppendMenuW(m, MF_STRING, C_OPEN, L"Open");
@@ -2711,8 +2995,8 @@ static DWORD DropEffectFor(int i) {
 
 struct DropTarget : IDropTarget {
     LONG ref = 1;
-    bool edge;
-    explicit DropTarget(bool e) : edge(e) {}
+    int edge;   // the screen whose trigger strip this is, or -1 for the dock itself
+    explicit DropTarget(int e) : edge(e) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override {
         if (riid == IID_IUnknown || riid == IID_IDropTarget) { *pp = this; AddRef(); return S_OK; }
         *pp = nullptr;
@@ -2721,14 +3005,14 @@ struct DropTarget : IDropTarget {
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref); }
     ULONG STDMETHODCALLTYPE Release() override { LONG r = InterlockedDecrement(&ref); if (!r) delete this; return r; }
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* d, DWORD k, POINTL pt, DWORD* eff) override {
-        if (edge) { if (!(gVisible && gSlideTarget == 1)) Show(); *eff = DROPEFFECT_NONE; return S_OK; }
+        if (edge >= 0) { if (!DockOutOn(edge) && edge < (int)gScreens.size()) Show(edge); *eff = DROPEFFECT_NONE; return S_OK; }
         gDragFiles = FilesFrom(d);
         gDragging = true;
         gHover = -2;
         return DragOver(k, pt, eff);
     }
     HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD* eff) override {
-        if (edge) { *eff = DROPEFFECT_NONE; return S_OK; }
+        if (edge >= 0) { *eff = DROPEFFECT_NONE; return S_OK; }
         int i = HitScreen(pt.x, pt.y);
         if (i != gHover) {
             gHover = i;
@@ -2740,11 +3024,11 @@ struct DropTarget : IDropTarget {
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {
-        if (!edge) { gDragging = false; gHover = -1; KillTimer(gDock, T_DRAGACT); Kick(); }
+        if (edge < 0) { gDragging = false; gHover = -1; KillTimer(gDock, T_DRAGACT); Kick(); }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* d, DWORD, POINTL pt, DWORD* eff) override {
-        if (edge) { *eff = DROPEFFECT_NONE; return S_OK; }
+        if (edge >= 0) { *eff = DROPEFFECT_NONE; return S_OK; }
         gDragging = false;
         KillTimer(gDock, T_DRAGACT);
         gDragFiles = FilesFrom(d);
@@ -2762,22 +3046,13 @@ struct DropTarget : IDropTarget {
     }
 };
 
-// ------------------------------------------------------------------ metrics / reload
-static void UpdateMetrics() {
-    HMONITOR m = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi = { sizeof mi };
-    GetMonitorInfoW(m, &mi);
-    gMon = mi.rcMonitor;
-    UINT dx = 96, dy = 96;
-    if (FAILED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 96;
-    gScale = dx / 96.f;
-}
+// ------------------------------------------------------------------ reload
 static void ReloadAll() {
     ClosePopup();
     LoadTheme();
     StyleGlass(gDockGlass);
     StyleGlass(gPopGlass);
-    UpdateMetrics();
+    UpdateScreens();
     for (auto& kv : gIconCache) delete kv.second;
     gIconCache.clear();
     for (auto& kv : gWndIcons) delete kv.second;
@@ -2794,18 +3069,21 @@ static void ReloadAll() {
 // ------------------------------------------------------------------ window procedures
 static LRESULT CALLBACK GlassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_DPICHANGED) return 0;   // moved to a screen with another scale: we already sized it for that one
     return DefWindowProcW(h, m, w, l);
 }
 
 static LRESULT CALLBACK EdgeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: OnEdgeHover(); return 0;
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: OnEdgeHover((int)GetWindowLongPtrW(h, GWLP_USERDATA)); return 0;
+    case WM_DPICHANGED: return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
 static LRESULT CALLBACK PopProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_DPICHANGED) return 0;
     bool panel = gPopKind == 3 || gPopKind == 4;
     float x = (float)GET_X_LPARAM(l), y = (float)GET_Y_LPARAM(l);
     switch (m) {
@@ -2894,7 +3172,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (gAttention.insert(win).second && !gVisible) { gNotchPending = true; UpdateNotch(); }
         } else if (code == HSHELL_WINDOWACTIVATED) {
             if (gAttention.erase(win) && !gVisible) UpdateNotch();
-            SetWindowPos(gEdge, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            for (const Screen& s : gScreens) SetWindowPos(s.edge, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (code == HSHELL_WINDOWDESTROYED) {
             gWinCache.erase(win);
             if (gAttention.erase(win) && !gVisible) UpdateNotch();
@@ -2924,9 +3202,11 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             KillTimer(h, T_SHOW);
             gShowPending = false;
             POINT pt; GetCursorPos(&pt);
-            RECT er; GetWindowRect(gEdge, &er);
-            InflateRect(&er, 3, 0);
-            if (PtInRect(&er, pt) && FullscreenLevel() < 2) Show();
+            if (gShowScreen >= (int)gScreens.size()) break;   // that screen has just gone
+            const Screen& s = gScreens[gShowScreen];
+            RECT er; GetWindowRect(s.edge, &er);
+            InflateRect(&er, 3, 3);
+            if (PtInRect(&er, pt) && FullscreenLevel(s.mon) < 2) Show(gShowScreen);
             break;
         }
         case T_HIDECHECK: HideCheck(); break;
@@ -2958,7 +3238,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MOUSEMOVE: {
         if (!gTracking) { TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent(&t); gTracking = true; }
-        int i = HitItem((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
+        int i = HitMouse(h, l);
         if (i != gHover) {
             gHover = i;
             KillTimer(h, T_HOVERPOP);
@@ -2974,13 +3254,13 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!gMenuOpen && !gDragging) { gHover = -1; KillTimer(h, T_HOVERPOP); Kick(); }
         return 0;
     case WM_LBUTTONDOWN:
-        gPressed = HitItem((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
+        gPressed = HitMouse(h, l);
         SetCapture(h);
         Kick();
         return 0;
     case WM_LBUTTONUP: {
         ReleaseCapture();
-        int i = HitItem((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
+        int i = HitMouse(h, l);
         int p = gPressed;
         gPressed = -1;
         if (i >= 0 && i == p) OnClick(i, (w & MK_SHIFT) != 0);
@@ -2988,20 +3268,20 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MBUTTONUP: {
-        int i = HitItem((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
+        int i = HitMouse(h, l);
         if (i >= 0 && gItems[i].kind == KApp) Launch(gItems[i]);
         return 0;
     }
-    case WM_RBUTTONUP: ContextMenu(HitItem((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l))); return 0;
+    case WM_RBUTTONUP: ContextMenu(HitMouse(h, l)); return 0;
     case WM_MOUSEWHEEL: {
         POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
         OnWheel(HitScreen(pt.x, pt.y), GET_WHEEL_DELTA_WPARAM(w));
         return 0;
     }
     case WM_HOTKEY:
-        if (gVisible && gSlideTarget == 1) Hide(); else Show(true);
+        if (gVisible && gSlideTarget == 1) Hide(); else Show(CursorScreen(), true);
         return 0;
-    case WM_APP_SHOW: Show(true); return 0;
+    case WM_APP_SHOW: Show(CursorScreen(), true); return 0;
     case WM_APP_HIDETB: if (gCfg.hideTaskbar) { ShowTray(true); ApplyWorkArea(); } return 0;
     case WM_APP_SYS:
         switch (w) {
@@ -3031,7 +3311,10 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == SPI_SETWORKAREA) { ApplyWorkArea(); return 0; }
         if (l && !wcscmp((const wchar_t*)l, L"ImmersiveColorSet")) ReloadAll();
         return 0;
-    case WM_DISPLAYCHANGE: case WM_DPICHANGED: ReloadAll(); gWorkChanged = false; ApplyWorkArea(); return 0;
+    case WM_DPICHANGED:
+        if (!ScreensChanged()) return 0;   // only the dock moving between screens with different scales
+        [[fallthrough]];
+    case WM_DISPLAYCHANGE: ReloadAll(); gWorkOrig.clear(); ApplyWorkArea(); return 0;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION: if (w) { ShowTray(false); RestoreWorkArea(); } return 0;
     case WM_DESTROY: RevokeDragDrop(gDock); PostQuitMessage(0); return 0;
@@ -3043,6 +3326,16 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static HWND MakeWnd(const wchar_t* cls, DWORD ex) {
     return CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, cls, kApp, WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, gInst, nullptr);
 }
+static HWND MakeEdge(int screen) {
+    HWND h = MakeWnd(L"GlideEdge", WS_EX_LAYERED);
+    SetWindowLongPtrW(h, GWLP_USERDATA, screen);
+    SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);   // alpha 1: invisible but still receives the mouse
+    auto* drop = new DropTarget(screen);
+    RegisterDragDrop(h, drop);   // takes its own reference
+    drop->Release();
+    return h;
+}
+static void DestroyEdge(HWND h) { RevokeDragDrop(h); DestroyWindow(h); }
 static void Register(const wchar_t* name, WNDPROC proc, HBRUSH bg = nullptr) {
     WNDCLASSW wc = {};
     wc.lpfnWndProc = proc; wc.hInstance = gInst; wc.lpszClassName = name;
@@ -3069,7 +3362,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
 
     LoadConfig();
     LoadTheme();
-    UpdateMetrics();
     gSmallIcon = (HICON)LoadImageW(gInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
 
     Register(L"GlideGlass", GlassProc, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -3081,23 +3373,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gDock = MakeWnd(L"GlideDock", WS_EX_LAYERED);
     gPopGlass = MakeWnd(L"GlideGlass", 0);
     gPop = MakeWnd(L"GlidePop", WS_EX_LAYERED);
-    gEdge = MakeWnd(L"GlideEdge", WS_EX_LAYERED);
     gNotch = MakeWnd(L"GlideNotch", WS_EX_LAYERED | WS_EX_TRANSPARENT);
     StyleGlass(gDockGlass);
     StyleGlass(gPopGlass);
-    SetLayeredWindowAttributes(gEdge, 0, 1, LWA_ALPHA);   // alpha 1: invisible but still receives the mouse
+    UpdateScreens();
 
     RefreshTrash();
     RebuildModel();
-    ShowWindow(gEdge, SW_SHOWNOACTIVATE);
 
     gShellMsg = RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(gDock);
     gTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(gDock, gTaskbarCreated, MSGFLT_ALLOW, nullptr);
     RegisterHotKey(gDock, 1, MOD_WIN | MOD_NOREPEAT, VK_OEM_3);   // Win+` toggles the dock
-    RegisterDragDrop(gDock, new DropTarget(false));
-    RegisterDragDrop(gEdge, new DropTarget(true));
+    RegisterDragDrop(gDock, new DropTarget(-1));
 
     SysInit(gDock, WM_APP_SYS);
     gLastExplorerTray = ExplorerTrayWindow();
@@ -3108,7 +3397,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     FlyoutHook(true);
 
     gPeekUntil = Now() + 1.2;   // brief peek on start so you can see it's running
-    Show();
+    Show(0);
 
     MSG msg;
     for (;;) {
@@ -3135,7 +3424,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     RemoveOwnTrayIcon();
     TrayStop();
     SysShutdown();
-    RevokeDragDrop(gEdge);
+    for (const Screen& s : gScreens) DestroyEdge(s.edge);
     DeregisterShellHookWindow(gDock);
     if (gTbHook) UnhookWinEvent(gTbHook);
     FlyoutHook(false);
