@@ -41,6 +41,11 @@ public static class D {
     RECT r = Rect(h); IntPtr l = new IntPtr(((y - r.T) << 16) | ((x - r.L) & 0xFFFF));
     PostMessage(h, 0x201, IntPtr.Zero, l); PostMessage(h, 0x202, IntPtr.Zero, l);
   }
+  public static void RightClick(IntPtr h, int x, int y) {
+    RECT r = Rect(h); IntPtr l = new IntPtr(((y - r.T) << 16) | ((x - r.L) & 0xFFFF));
+    PostMessage(h, 0x204, IntPtr.Zero, l); PostMessage(h, 0x205, IntPtr.Zero, l);
+  }
+  public static void CloseMenu(IntPtr h) { PostMessage(h, 0x1F, IntPtr.Zero, IntPtr.Zero); }   // WM_CANCELMODE
 }
 '@
 $Exe = (Resolve-Path $Exe).Path
@@ -118,6 +123,19 @@ try {
     Pick 3 1 5 (1.3 * $z); Check 'size goes back' ((Saved 'Size') -eq '100')
     Pick 4 1 4 $z; $f = Saved 'Font'; Check 'a font can be picked' ([bool]$f) $f; Shot 'Glass-dark-font' $s
     Pick 4 0 4 $z; Check 'and the Windows one again' (-not (Saved 'Font'))
+    # the other panels and the menu, in the same look
+    $dock = [D]::FindWindow('GlideDock', [NullString]::Value)
+    $g = [D]::Glass($script:pop, [math]::Ceiling(10 * $z)); $x = [int](($g.L + $g.R) / 2)
+    [D]::Move($x, $g.B - 158 * $z); [D]::Click($dock, $x, $g.B - 158 * $z); Start-Sleep -Milliseconds 600
+    Check 'the control centre opens' ([D]::IsWindowVisible($script:pop)); Shot 'Panel-control' $s
+    [D]::Move($x, $g.B - 303 * $z); [D]::Click($dock, $x, $g.B - 303 * $z); Start-Sleep -Milliseconds 600
+    Shot 'Panel-folder' $s
+    [D]::Move($x, $g.B - 360 * $z); Start-Sleep -Milliseconds 1200; Shot 'Panel-windows' $s
+    [D]::RightClick($dock, $x, $g.B - 360 * $z); Start-Sleep -Milliseconds 800
+    $menu = [D]::FindWindow('#32768', [NullString]::Value)
+    Check 'the right-click menu opens' ([D]::IsWindowVisible($menu)); Shot 'Menu' $s
+    [D]::CloseMenu($dock); Start-Sleep -Milliseconds 400
+    Open-Panel
     Pick 5 3 4 $z; Start-Sleep -Milliseconds 500; $g = [D]::Glass($script:pop, [math]::Ceiling(10 * $z))
     Check 'position moves the dock' ((Saved 'Edge') -eq 'Bottom' -and $s.B - $g.B -eq [math]::Round(8 * $z)) "dock $g"
     Shot 'Glass-dark-bottom' $s
