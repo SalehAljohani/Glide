@@ -50,6 +50,18 @@ jobs:
         shell: powershell
         run: .\tools\test-look.ps1 -Exe .\Glide.exe -Out look
 
+      - name: TEMPORARY screenshots in the log
+        if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          foreach ($f in @(Get-ChildItem look\*.png) + @(Get-Item position\Top-1-popup.png)) {
+            $b = [Drawing.Bitmap]::FromFile($f.FullName); $x = if ($f.Name -match 'Top|bottom') { 200 } else { 500 }
+            $c = $b.Clone((New-Object Drawing.Rectangle $x, 0, ($b.Width - $x), $b.Height), $b.PixelFormat)
+            $m = New-Object IO.MemoryStream; $c.Save($m, [Drawing.Imaging.ImageFormat]::Jpeg)
+            "IMG $($f.BaseName)"; [Convert]::ToBase64String($m.ToArray()) -split '(.{4000})' | ? { $_ } | % { "B64 $_" }
+          }
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

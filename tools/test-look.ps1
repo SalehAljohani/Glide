@@ -27,9 +27,14 @@ public static class D {
   }
   public static RECT Rect(IntPtr h) { RealPixels(); RECT r; GetWindowRect(h, out r); return r; }
   public static void Move(int x, int y) { RealPixels(); SetCursorPos(x, y); }
-  // the glass behind the dock: the first visible one (the other belongs to popups)
-  public static RECT Glass() {
-    for (IntPtr h = IntPtr.Zero; (h = FindWindowEx(IntPtr.Zero, h, "GlideGlass", null)) != IntPtr.Zero;) if (IsWindowVisible(h)) return Rect(h);
+  // the glass behind the dock: of the visible ones, the one that isn't the popup's (given without its shadow)
+  public static RECT Glass(IntPtr pop, int margin) {
+    RECT p = Rect(pop);
+    for (IntPtr h = IntPtr.Zero; (h = FindWindowEx(IntPtr.Zero, h, "GlideGlass", null)) != IntPtr.Zero;) {
+      if (!IsWindowVisible(h)) continue;
+      RECT r = Rect(h);
+      if (r.L != p.L + margin || r.T != p.T + margin) return r;
+    }
     return new RECT();
   }
   public static void Click(IntPtr h, int x, int y) {
@@ -99,7 +104,7 @@ try {
     Pick 2 2 4 $z; Check 'accent is saved' ((Saved 'Accent') -eq 'Amber'); Shot 'Solid-light-amber' $s
     Pick 1 1 3 $z; Pick 0 0 3 $z
     Pick 3 3 5 $z
-    $g = [D]::Glass(); $w = $g.R - $g.L
+    $g = [D]::Glass($script:pop, [math]::Ceiling(13 * $z)); $w = $g.R - $g.L
     Check 'size is saved' ((Saved 'Size') -eq '130')
     Check 'size changes the dock' ([math]::Abs($w - 68 * $z) -le 3) "$w px wide"
     Check 'the panel is still open' ([D]::IsWindowVisible($script:pop))
@@ -107,7 +112,7 @@ try {
     Pick 3 1 5 (1.3 * $z); Check 'size goes back' ((Saved 'Size') -eq '100')
     Pick 4 1 4 $z; $f = Saved 'Font'; Check 'a font can be picked' ([bool]$f) $f; Shot 'Glass-dark-font' $s
     Pick 4 0 4 $z; Check 'and the Windows one again' (-not (Saved 'Font'))
-    Pick 5 3 4 $z; Start-Sleep -Milliseconds 500; $g = [D]::Glass()
+    Pick 5 3 4 $z; Start-Sleep -Milliseconds 500; $g = [D]::Glass($script:pop, [math]::Ceiling(10 * $z))
     Check 'position moves the dock' ((Saved 'Edge') -eq 'Bottom' -and $s.B - $g.B -eq [math]::Round(8 * $z)) "dock $g"
     Shot 'Glass-dark-bottom' $s
     [D]::Move(($s.L + $s.R) / 2, $s.T + 200)

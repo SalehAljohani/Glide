@@ -1573,12 +1573,12 @@ static void Toggle(Graphics& g, const RectF& r, bool on, bool hover) {
     float cy = r.Y + r.Height / 2;
     if (on) {
         SolidBrush b(Accent()); g.FillPath(&b, &p);
-        float d = r.Height - S(hover ? 6 : 8);
+        float d = r.Height - S(hover ? 6.f : 8.f);
         SolidBrush k(C(gLook.onAccent)); g.FillEllipse(&k, r.GetRight() - S(4) - d - (hover ? 0.f : S(1)), cy - d / 2, d, d);
     } else {
         if (hover) { SolidBrush hb(Hover()); g.FillPath(&hb, &p); }
         Pen pen(Text2(), S(1)); g.DrawPath(&pen, &p);
-        float d = r.Height - S(hover ? 8 : 10);
+        float d = r.Height - S(hover ? 8.f : 10.f);
         SolidBrush k(Text2()); g.FillEllipse(&k, r.X + S(5) - (hover ? S(1) : 0.f), cy - d / 2, d, d);
     }
 }
