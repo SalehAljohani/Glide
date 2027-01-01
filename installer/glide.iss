@@ -30,6 +30,7 @@ Name: autostart; Description: "Start Glide when I sign in"
 
 [Files]
 Source: "..\Glide.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\GlideGuard.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"
 Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"
@@ -50,14 +51,15 @@ Type: dirifempty; Name: "{app}"
 
 [Code]
 // Quit a running Glide cleanly (it restores the Windows taskbar) before its exe is replaced or removed.
-// --quit only posts WM_CLOSE, so wait up to 10 s for the dock's singleton mutex to go away.
+// --quit only posts WM_CLOSE, so wait up to 10 s for the dock's singleton mutex to go away,
+// and for the guard's: it exits right after the dock.
 procedure QuitGlide();
 var Code, I: Integer;
 begin
   if FileExists(ExpandConstant('{app}\Glide.exe')) then
     Exec(ExpandConstant('{app}\Glide.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   I := 0;
-  while CheckForMutexes('Local\Glide.Dock.Singleton') and (I < 100) do begin
+  while CheckForMutexes('Local\Glide.Dock.Singleton,Local\Glide.Guard') and (I < 100) do begin
     Sleep(100);
     I := I + 1;
   end;
