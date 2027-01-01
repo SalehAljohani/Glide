@@ -4,6 +4,8 @@ name: Check
 
 on:
   pull_request:
+  push:
+    branches: [main]  # two pull requests can each pass and still break each other once both are merged
   workflow_dispatch:
 
 permissions:
@@ -18,30 +20,79 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Try ways to a desktop with normal rights
-        shell: powershell
-        run: |
-          $src = [IO.File]::ReadAllText('tools\test-launch.ps1'); $a = $src.IndexOf("Add-Type @'"); $b = $src.IndexOf("'@", $a + 12)
-          Invoke-Expression $src.Substring($a, $b + 2 - $a)
-          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select EnableLUA, FilterAdministratorToken, ConsentPromptBehaviorAdmin | Format-List
-          whoami; query session
-          function Show([string]$n) { Get-Process $n -ErrorAction SilentlyContinue | ForEach-Object { "$n $($_.Id) session $($_.SessionId) $([L]::Rights($_.Id))" } }
-          Show explorer
-          "sid $((New-Object Security.Principal.NTAccount $env:USERNAME).Translate([Security.Principal.SecurityIdentifier]).Value -replace '.*-')"
-          Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System FilterAdministratorToken 1 -Type DWord
-          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
-          $pw = "G$([guid]::NewGuid())!"; "::add-mask::$pw"
-          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
-          Set-LocalUser $env:USERNAME -Password $sec
-          $cred = New-Object PSCredential $env:USERNAME, $sec
-          '--- notepad'; Start-Process C:\Windows\System32\notepad.exe -Credential $cred -WorkingDirectory C:\; Start-Sleep 3; Show notepad
-          Stop-Process -Name explorer -Force; Start-Sleep 2
-          '--- explorer'; Start-Process C:\Windows\explorer.exe -Credential $cred -WorkingDirectory C:\ -LoadUserProfile; Start-Sleep 12; Show explorer
-          "tray $([L]::FindWindow('Shell_TrayWnd', [NullString]::Value))"
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select -First 3 | Format-List Message
       - name: Build
         shell: cmd
         run: build.cmd
-      - name: Launch
+
+      - name: Build the base
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          git worktree add ../base HEAD^1
+          cmd /c ..\base\build.cmd
+          exit $LASTEXITCODE
+
+      - name: Run and compare
         shell: powershell
-        run: .\tools\test-launch.ps1 -Exe .\Glide.exe
+        run: |
+          $a = @{ Exe = '.\Glide.exe' }
+          if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
+          .\tools\perf-check.ps1 @a
+
+      - name: Test the settings file
+        shell: powershell
+        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
+
+      - name: Test the dock on every edge
+        shell: powershell
+        run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
+
+      - name: Test that clicked apps open in front
+        if: always()
+        shell: powershell
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
+
+      - name: Test the appearance panel
+        if: always()
+        shell: powershell
+        run: .\tools\test-look.ps1 -Exe .\Glide.exe -Out look
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Screenshots
+          path: |
+            position
+            look
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glide
+          path: |
+            Glide.exe
+            GlideGuard.exe
+          retention-days: 7
+
+  # Start and Quick Settings look and sit like Windows 11's only on this newer server version
+  flyouts:
+    needs: check  # test the same exe; this machine has a newer compiler
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Glide
+
+      - name: Test Start and Quick Settings beside the dock
+        shell: powershell
+        run: .\tools\test-flyouts.ps1 -Exe .\Glide.exe -Out flyouts
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Flyout screenshots
+          path: flyouts
+          retention-days: 7
