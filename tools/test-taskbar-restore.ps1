@@ -96,4 +96,6 @@ try {
 }
 'start-up, launch to taskbar hidden: {0} ms' -f ($starts -join ', ')
 $res | Format-List | Out-String
-'RESULT: ' + $(if ($res.pass -contains $false) { 'FAIL' } else { 'PASS' })
+$failed = $res.pass -contains $false
+'RESULT: ' + $(if ($failed) { 'FAIL' } else { 'PASS' })
+exit [int]$failed
