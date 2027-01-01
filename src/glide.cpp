@@ -113,9 +113,10 @@ static void SaveConfig() {
     CfgPut(L"Dock", L"HideTaskbar", gCfg.hideTaskbar ? L"1" : L"0");
     CfgPut(L"Dock", L"Edge", kEdgeNames[(int)gCfg.edge]);
     CfgPut(L"Dock", L"AllScreens", gCfg.allScreens ? L"1" : L"0");
-    WritePrivateProfileStringW(L"Pins", nullptr, nullptr, gCfgPath.c_str());
-    CfgPut(L"Pins", L"Count", std::to_wstring(gCfg.pins.size()));
-    for (size_t i = 0; i < gCfg.pins.size(); i++) CfgPut(L"Pins", L"Pin" + std::to_wstring(i + 1), gCfg.pins[i]);
+    // the whole section in one write: pin by pin, a crash part-way would lose the rest
+    wstring sec = L"Count=" + std::to_wstring(gCfg.pins.size()) + L'\0';
+    for (size_t i = 0; i < gCfg.pins.size(); i++) sec += L"Pin" + std::to_wstring(i + 1) + L"=" + gCfg.pins[i] + L'\0';
+    WritePrivateProfileSectionW(L"Pins", sec.c_str(), gCfgPath.c_str());
 }
 
 // First run: start from the apps already pinned to the Windows taskbar, plus Downloads.
@@ -153,8 +154,13 @@ static void LoadConfig() {
     }
     gCfg = Config();
     gCfg.iconSize = std::clamp(CfgInt(L"IconSize", 44), 24, 96);
-    // the menu used to offer 32 / 48 / 64, which felt too far apart: move those saved choices to the new steps
-    if (gCfg.iconSize == 32) gCfg.iconSize = 36; else if (gCfg.iconSize == 48) gCfg.iconSize = 44; else if (gCfg.iconSize == 64) gCfg.iconSize = 56;
+    // the menu used to offer 32 / 48 / 64, which felt too far apart: move those saved choices to the new steps,
+    // once, so the same numbers typed into the settings file later are kept
+    if (CfgInt(L"Version", 0) < 1) {
+        if (gCfg.iconSize == 32) gCfg.iconSize = 36; else if (gCfg.iconSize == 48) gCfg.iconSize = 44; else if (gCfg.iconSize == 64) gCfg.iconSize = 56;
+        CfgPut(L"Dock", L"IconSize", std::to_wstring(gCfg.iconSize));
+        CfgPut(L"Dock", L"Version", L"1");
+    }
     gCfg.hoverZoom = std::clamp(CfgInt(L"HoverZoom", 116), 100, 160);
     gCfg.showDelay = std::clamp(CfgInt(L"ShowDelay", 80), 0, 2000);
     gCfg.hideDelay = std::clamp(CfgInt(L"HideDelay", 350), 0, 5000);
@@ -2152,10 +2158,12 @@ static void Activate(HWND h) {
 
 static void Launch(Item& it, const wstring& params = L"", const wchar_t* verb = nullptr) {
     if (it.launch.empty()) return;
-    if (StartsWithI(it.launch, kAppsFolder)) Open(L"explorer.exe", it.launch.c_str());
-    else ShellExecuteW(nullptr, verb, it.launch.c_str(), params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
+    // ShellExecute can show a dialog and run messages meanwhile, which may rebuild gItems: don't touch `it` after it
+    wstring launch = it.launch;
     it.bounce = Now();
     Kick();
+    if (StartsWithI(launch, kAppsFolder)) Open(L"explorer.exe", launch.c_str());
+    else ShellExecuteW(nullptr, verb, launch.c_str(), params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
 static void AppClick(int i, bool newInstance) {
@@ -2290,15 +2298,11 @@ static void ApplyTaskbar() {
 // stays while a shell flyout has focus. So the hooks stay on while the dock is hidden; they only wake on OS events.
 static HWINEVENTHOOK gFlyHooks[3];
 // 0 = not a shell flyout host, 1 = notification centre / Quick Settings, 2 = Start or Search
-static int ShellFlyoutHost(DWORD pid) {
-    static std::map<DWORD, int> cache;
-    auto f = cache.find(pid);
-    if (f != cache.end()) return f->second;
+static int ShellFlyoutHost(DWORD pid) {   // not cached: Windows reuses pids, and the lookup takes microseconds
     wstring p = ProcessPath(pid);
     const wchar_t* n = PathFindFileNameW(p.c_str());
-    int k = !_wcsicmp(n, L"StartMenuExperienceHost.exe") || !_wcsicmp(n, L"SearchHost.exe") ? 2
+    return !_wcsicmp(n, L"StartMenuExperienceHost.exe") || !_wcsicmp(n, L"SearchHost.exe") ? 2
           : !_wcsicmp(n, L"ShellExperienceHost.exe") || !_wcsicmp(n, L"ShellHost.exe") ? 1 : 0;
-    return cache[pid] = k;
 }
 static bool ShellFlyoutFocused() {
     DWORD pid = 0;
@@ -2453,7 +2457,7 @@ enum {
 static void ReloadAll();
 
 // The menus are ordinary Win32 popup menus (keyboard, submenus and dismissal come for free) with owner-drawn
-// rows, sized and spaced like Windows 11's own shell menus (Win+X): 32 px rows, 14 px text, rounded hover.
+// rows, sized and spaced like Windows 11's own shell menus (Win+X): 40 px rows, 15 px text, rounded hover.
 // Rows are only measured and painted while a menu is open; nothing is kept afterwards.
 struct MenuRow { wstring text; HMENU sub = nullptr; bool sep = false, header = false, checked = false, disabled = false, gutter = false; };
 static std::deque<MenuRow> gMenuRows;
@@ -2751,6 +2755,14 @@ static void GlideMenu() {
 // "End task" force-ends an app at once, like Task Manager's End task: every process running the app's exe
 // (so apps hiding in the tray, e.g. Discord, are caught too), the processes behind its windows, and
 // everything those started. Only built when the menu opens; nothing runs in the background.
+static ULONGLONG ProcessStart(DWORD pid) {   // 0 when Windows won't say
+    FILETIME c = {}, e, k, u;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) { GetProcessTimes(p, &c, &e, &k, &u); CloseHandle(p); }
+    return ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+}
+// A process keeps its parent's pid after the parent is gone, and Windows may give that pid to another program:
+// only a process that started after `parent` can really be its child.
+static bool IsChildOf(DWORD pid, DWORD parent) { ULONGLONG c = ProcessStart(pid), p = ProcessStart(parent); return c && p && c >= p; }
 struct KillTarget { DWORD pid; wstring path; };
 static bool NeverKill(const wstring& path) {
     static const wchar_t* shell[] = { L"explorer.exe", L"ApplicationFrameHost.exe", L"dwm.exe", L"csrss.exe", L"winlogon.exe",
@@ -2795,7 +2807,7 @@ static vector<KillTarget> KillTargets(const Item& it) {
     for (bool grew = true; grew;) {
         grew = false;
         for (auto& [pid, par] : parent)
-            if (!all.count(pid) && all.count(par) && !otherApps.count(pid) && pid != gSelfPid && pid > 4) { all.insert(pid); grew = true; }
+            if (!all.count(pid) && all.count(par) && !otherApps.count(pid) && pid != gSelfPid && pid > 4 && IsChildOf(pid, par)) { all.insert(pid); grew = true; }
     }
     for (DWORD pid : all) {
         wstring path = ProcessPath(pid);

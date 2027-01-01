@@ -1,0 +1,48 @@
+# Builds every pull request and the commit it would merge into, then compares how heavy they are
+# (tools\perf-check.ps1). The runner has no GPU and no real desktop use: looks still need a PC.
+name: Check
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2022  # same toolchain as release.yml
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      - name: Build the base
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          git worktree add ../base HEAD^1
+          cmd /c ..\base\build.cmd
+          exit $LASTEXITCODE
+
+      - name: Run and compare
+        shell: powershell
+        run: |
+          $a = @{ Exe = '.\Glide.exe' }
+          if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
+          .\tools\perf-check.ps1 @a
+
+      - name: Test the settings file
+        shell: powershell
+        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glide
+          path: Glide.exe
+          retention-days: 7
