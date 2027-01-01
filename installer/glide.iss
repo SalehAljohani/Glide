@@ -31,6 +31,7 @@ Name: autostart; Description: "Start Glide when I sign in"
 [Files]
 Source: "..\Glide.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"
+Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"
 
 [Icons]
