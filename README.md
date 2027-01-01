@@ -8,7 +8,7 @@
 A small native dock that replaces the Windows taskbar, on the edge you like: left, right, top or bottom.
 It stays hidden until you push the mouse against that edge, on any of your screens, then glides in.
 
-- **Lightweight:** one ~420 KB exe (C++ / Win32 / GDI+ / DWM), no runtime to install.
+- **Lightweight:** one ~420 KB exe (C++ / Win32 / GDI+ / DWM) plus a small crash helper, no runtime to install.
   While hidden it uses **0 CPU**: no timers and no polling, it only wakes on OS events.
   Measured working set while hidden: about 3 MB.
 - **Look:** acrylic blur, rounded glass panel with a soft shadow, labels with a pointer.
@@ -72,12 +72,14 @@ Taskbar → Taskbar behaviors). Then Start, Search and Quick Settings open next 
 While Glide runs it hides the real taskbar and gives its strip back to your windows, so maximised windows reach the edge.
 With several screens it does that on each of them, and the dock comes out on whichever screen you push. Turn off
 **Show on every screen** to keep the dock on the main screen and the normal taskbar on the others.
-It brings both back when it quits or crashes.
+It brings both back when it quits. If it crashes or is ended from Task Manager, `GlideGuard.exe`, a small helper that
+sleeps until Glide is gone, brings them back instead. Keep it next to `Glide.exe`. If the taskbar is ever missing while
+Glide isn't running, run `GlideGuard.exe` yourself.
 
 ## Build
 
 ```
-build.cmd                       # needs VS 2022 Build Tools (C++) and the Windows SDK; makes Glide.exe
+build.cmd                       # needs VS 2022 Build Tools (C++) and the Windows SDK; makes Glide.exe and GlideGuard.exe
 Glide.exe --quit                # closes the running dock cleanly and restores the taskbar
 tools\rebuild-and-restart.ps1   # dev loop: quit, rebuild, start
 tools\gen-icons.ps1             # regenerates src\icons.h from Fluent UI System Icons SVGs

@@ -2276,6 +2276,26 @@ static void CALLBACK TbEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObj, LONG idCh
     GetClassNameW(h, c, 40);
     if (!wcscmp(c, L"Shell_TrayWnd") || (gCfg.allScreens && !wcscmp(c, L"Shell_SecondaryTrayWnd"))) PostMessageW(gDock, WM_APP_HIDETB, 0, 0);
 }
+static wstring SelfPath();
+// If Glide is killed it can't bring the taskbar back itself: GlideGuard.exe (guard.cpp) sleeps until this process
+// ends and does it then. Started once, the first time the taskbar is hidden.
+static void StartGuard() {
+    static bool started;
+    HANDLE self;
+    if (started || !DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self, SYNCHRONIZE, TRUE, 0)) return;
+    wstring exe = SelfPath();
+    exe = exe.substr(0, exe.find_last_of(L'\\') + 1) + L"GlideGuard.exe";
+    wstring cmd = L"\"" + exe + L"\" " + std::to_wstring((ULONG_PTR)self);
+    STARTUPINFOW si = { sizeof si };
+    si.dwFlags = STARTF_FORCEOFFFEEDBACK;   // no busy cursor
+    PROCESS_INFORMATION pi;
+    if (CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        started = true;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(self);
+}
 static void ApplyTaskbar() {
     if (gTbHook) { UnhookWinEvent(gTbHook); gTbHook = nullptr; }
     if (!gCfg.hideTaskbar) { ShowTray(false); RestoreWorkArea(); return; }
@@ -2284,6 +2304,7 @@ static void ApplyTaskbar() {
         GetWindowThreadProcessId(tb, &pid);
         gTbHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, TbEvent, pid, 0, WINEVENT_OUTOFCONTEXT);
     }
+    StartGuard();
     ShowTray(true);
     ApplyWorkArea();
 }

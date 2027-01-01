@@ -24,7 +24,7 @@ jobs:
         run: |
           $v = '${{ github.ref_name }}'.TrimStart('v')
           New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive Glide.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.md "dist\Glide-$v-portable.zip"
+          Compress-Archive Glide.exe, GlideGuard.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.md "dist\Glide-$v-portable.zip"
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             choco install innosetup -y --no-progress | Out-Null
             $env:PATH += ";${env:ProgramFiles(x86)}\Inno Setup 6"
