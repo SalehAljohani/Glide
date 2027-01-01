@@ -28,9 +28,12 @@ public static class L {
   static void Real() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }   // per thread, so before every measurement
   public static RECT Rect(IntPtr h) { Real(); RECT r; GetWindowRect(h, out r); return r; }
   public static double Scale(IntPtr h) { Real(); return GetDpiForWindow(h) / 96.0; }
+  // the glass behind the dock: a popup can have one too, further from the right edge
   public static RECT Glass() {
-    for (IntPtr h = IntPtr.Zero; (h = FindWindowEx(IntPtr.Zero, h, "GlideGlass", null)) != IntPtr.Zero;) if (IsWindowVisible(h)) return Rect(h);
-    return new RECT();
+    RECT best = new RECT();
+    for (IntPtr h = IntPtr.Zero; (h = FindWindowEx(IntPtr.Zero, h, "GlideGlass", null)) != IntPtr.Zero;)
+      if (IsWindowVisible(h)) { RECT r = Rect(h); if (r.R > best.R) best = r; }
+    return best;
   }
   public static void Move(int x, int y) { Real(); SetCursorPos(x, y); }
   public static bool Click(int x, int y) {
@@ -38,10 +41,6 @@ public static class L {
     INPUT[] i = new INPUT[1]; i[0].m.flags = 2; uint n = SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
     System.Threading.Thread.Sleep(60); i[0].m.flags = 4; return n + SendInput(1, i, Marshal.SizeOf(typeof(INPUT))) == 2;
   }
-  [StructLayout(LayoutKind.Sequential)] public struct PT { public int X, Y; }
-  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PT p);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
-  public static string At(int x, int y) { Real(); PT p; p.X = x; p.Y = y; var b = new System.Text.StringBuilder(99); IntPtr h = WindowFromPoint(p); GetClassName(h, b, 99); return b + " of process " + Pid(h); }
   public static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
   public static string Rights(uint pid) {
     IntPtr p = OpenProcess(0x1000, false, pid), t; int v, n; string s = "unknown";
@@ -71,7 +70,7 @@ function Shot([string]$name) {
     New-Item -ItemType Directory -Force $Out | Out-Null
     $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object Drawing.Bitmap $s.Width, $s.Height
     $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($s.X, $s.Y, 0, 0, $bmp.Size); $g.Dispose()
-    $bmp.Save((Join-Path $Out "$name.png")); $m = New-Object IO.MemoryStream; $bmp.Save($m, [Drawing.Imaging.ImageFormat]::Jpeg); "IMG $name $([Convert]::ToBase64String($m.ToArray()))"; $bmp.Dispose()
+    $bmp.Save((Join-Path $Out "$name.png")); $bmp.Dispose()
 }
 function Check([string]$what, [bool]$ok, [string]$detail) { "$(if ($ok) { 'ok  ' } else { 'FAIL' }) $what$(if ($detail) { " | $detail" })"; if (-not $ok) { $script:fails++ } }
 
@@ -117,12 +116,11 @@ try {
             # Start is first, then the pins: 12 px padding, 44 px icons 11 px apart
             $d = [L]::Glass(); $z = [L]::Scale($script:dock)
             $x = [int](($d.L + $d.R) / 2); $y = [int]($d.T + (12 + ($i + 1) * 55 + 22) * $z)
-            "DBG under pointer: $([L]::At($x, $y)); glide $($g.Id)"; Shot 'before'; $all = @(Get-Process | ForEach-Object Id)
             $sent = [L]::Click($x, $y)
             $script:p = $null
             $opened = Wait-For { $script:p = Get-Process $pin.App -ErrorAction SilentlyContinue | Where-Object { $old -notcontains $_.Id } | Select-Object -First 1; $null -ne $script:p } 8000
             Check "$name`: opens" ($front -and $sent -and $opened -ge 0) "$opened ms, other app in front before: $front"
-            if (-not $script:p) { Shot "$($pin.App)-$n"; "DBG new: $((Get-Process | Where-Object { $all -notcontains $_.Id } | ForEach-Object Name) -join ',') front: $((Get-Process -Id ([L]::Pid([L]::GetForegroundWindow()))).Name) exists: $(Test-Path $pin.Path)"; "     clicked $x,$y on the dock at $($d.L),$($d.T),$($d.R),$($d.B)"; continue }
+            if (-not $script:p) { Shot "$($pin.App)-$n"; "     clicked $x,$y on the dock at $($d.L),$($d.T),$($d.R),$($d.B)"; continue }
             $mine += $script:p
             $ms = Wait-For { [L]::Pid([L]::GetForegroundWindow()) -eq $script:p.Id } 4000
             Check "$name`: comes to the front" ($ms -ge 0) "$ms ms"
