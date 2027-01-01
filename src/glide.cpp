@@ -11,6 +11,9 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include <shlobj.h>
+#include <exdisp.h>
+#include <shldisp.h>
+#include <servprov.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
 #include <shellscalingapi.h>
@@ -81,7 +84,57 @@ static bool EqI(const wstring& a, const wstring& b) { return !a.empty() && _wcsi
 static bool StartsWithI(const wstring& s, const wchar_t* p) { size_t n = wcslen(p); return s.size() >= n && _wcsnicmp(s.c_str(), p, n) == 0; }
 static bool HasExt(const wstring& p, const wchar_t* e) { return _wcsicmp(PathFindExtensionW(p.c_str()), e) == 0; }
 static bool IsDir(const wstring& p) { DWORD a = GetFileAttributesW(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
-static void Open(const wchar_t* what, const wchar_t* args = nullptr) { ShellExecuteW(nullptr, nullptr, what, args, nullptr, SW_SHOWNORMAL); }
+template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+static bool Elevated() {
+    static const bool e = [] {
+        HANDLE t; TOKEN_ELEVATION te = {}; DWORD n = 0;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
+        GetTokenInformation(t, TokenElevation, &te, sizeof te, &n);
+        CloseHandle(t);
+        return te.TokenIsElevated != 0;
+    }();
+    return e;
+}
+// Asks the desktop's Explorer, which runs with the user's normal rights, to open something for us.
+static bool OpenViaExplorer(const wchar_t* what, const wchar_t* args) {
+    IShellWindows* sw = nullptr; IDispatch* d = nullptr; IServiceProvider* sp = nullptr; IShellBrowser* sb = nullptr;
+    IShellView* sv = nullptr; IDispatch* bg = nullptr; IShellFolderViewDual* fv = nullptr; IDispatch* app = nullptr; IShellDispatch2* sd = nullptr;
+    VARIANT desk, none; long hw = 0;
+    VariantInit(&desk); VariantInit(&none);
+    desk.vt = VT_I4; desk.lVal = CSIDL_DESKTOP;
+    bool ok = SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw)))
+        && sw->FindWindowSW(&desk, &none, SWC_DESKTOP, &hw, SWFO_NEEDDISPATCH, &d) == S_OK
+        && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&sp)))
+        && SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&sb)))
+        && SUCCEEDED(sb->QueryActiveShellView(&sv))
+        && SUCCEEDED(sv->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&bg)))
+        && SUCCEEDED(bg->QueryInterface(IID_PPV_ARGS(&fv)))
+        && SUCCEEDED(fv->get_Application(&app))
+        && SUCCEEDED(app->QueryInterface(IID_PPV_ARGS(&sd)));
+    if (ok) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId((HWND)(LONG_PTR)hw, &pid);
+        if (pid) AllowSetForegroundWindow(pid);   // lets what it opens come to the front
+        VARIANT a, show;
+        VariantInit(&a); VariantInit(&show);
+        if (args) { a.vt = VT_BSTR; a.bstrVal = SysAllocString(args); }
+        show.vt = VT_I4; show.lVal = SW_SHOWNORMAL;
+        BSTR f = SysAllocString(what);
+        ok = SUCCEEDED(sd->ShellExecute(f, a, none, none, show));
+        SysFreeString(f);
+        VariantClear(&a);
+    }
+    SafeRelease(sd); SafeRelease(app); SafeRelease(fv); SafeRelease(bg); SafeRelease(sv);
+    SafeRelease(sb); SafeRelease(sp); SafeRelease(d); SafeRelease(sw);
+    return ok;
+}
+// Opens an app, file or link with the user's normal rights. What an elevated Glide starts itself would be elevated
+// too (a browser, a download...), so then Explorer does it; if it can't, nothing opens rather than opening as admin.
+static void Open(const wchar_t* what, const wchar_t* args = nullptr) {
+    if (!Elevated()) ShellExecuteW(nullptr, nullptr, what, args, nullptr, SW_SHOWNORMAL);
+    else if (!OpenViaExplorer(what, args)) MessageBeep(MB_ICONWARNING);
+}
 
 // ------------------------------------------------------------------ config
 struct Config {
@@ -302,7 +355,6 @@ static bool TextTarget() {
     gTextRT->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &gTextBrush);
     return true;
 }
-template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 // fam 0 = text, 1 = semibold; px is in device pixels (the targets run at 96 DPI, so DIPs are pixels)
 static TFont* GetFont(int fam, float px) {
@@ -1946,7 +1998,8 @@ static void Launch(Item& it, const wstring& params = L"", const wchar_t* verb = 
     it.bounce = Now();
     Kick();
     if (StartsWithI(launch, kAppsFolder)) Open(L"explorer.exe", launch.c_str());
-    else ShellExecuteW(nullptr, verb, launch.c_str(), params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
+    else if (verb) ShellExecuteW(nullptr, verb, launch.c_str(), params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
+    else Open(launch.c_str(), params.empty() ? nullptr : params.c_str());
 }
 
 static void AppClick(int i, bool newInstance) {
