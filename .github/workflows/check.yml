@@ -36,11 +36,9 @@ jobs:
           New-Item HKLM:\SOFTWARE\Microsoft\Windows\DWM -Force -ErrorAction SilentlyContinue | Out-Null
           Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\DWM ForceEffectMode 2 -Type DWord
           Stop-Process -Name dwm -Force; Start-Sleep 8; Get-Process dwm | Format-Table Id, StartTime
-      - name: Pictures
-        if: always()
+      - name: Measure
         shell: powershell
         run: |
-          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-dark '--dark'
-          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-light '--light'
-          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-bottom '--dark --edge bottom'
-          .\prototype\shots.ps1 .\out\Glide.exe glide-now
+          function Dwm { [int]((Get-Process dwm | Measure-Object CPU -Sum).Sum * 1000) }
+          foreach ($round in 1, 2) { foreach ($e in '.\out\Glide.exe', '.\out\proto\Glide.exe') {
+            $a = Dwm; $t = [Diagnostics.Stopwatch]::StartNew(); .\tools\perf-check.ps1 -Exe $e; "DWM $round $e $((Dwm) - $a) ms in $([int]$t.Elapsed.TotalSeconds) s" } }
