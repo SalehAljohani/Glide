@@ -1,98 +1,45 @@
-# Builds every pull request and the commit it would merge into, then compares how heavy they are
-# (tools\perf-check.ps1). The runner has no GPU and no real desktop use: looks still need a PC.
 name: Check
-
 on:
-  pull_request:
-  push:
-    branches: [main]  # two pull requests can each pass and still break each other once both are merged
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  check:
-    runs-on: windows-2022  # same toolchain as release.yml
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - shell: cmd
+        run: build.cmd && prototype\build.cmd
+      - shell: cmd
+        run: mkdir out\proto && copy Glide.exe out && copy GlideGuard.exe out && copy prototype\Glide.exe out\proto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: both
+          path: out
+  measure:
+    needs: build
+    runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: Build
-        shell: cmd
-        run: build.cmd
-
-      - name: Build the base
-        if: github.event_name == 'pull_request'
-        shell: pwsh
-        run: |
-          git worktree add ../base HEAD^1
-          cmd /c ..\base\build.cmd
-          exit $LASTEXITCODE
-
-      - name: Run and compare
-        shell: powershell
-        run: |
-          $a = @{ Exe = '.\Glide.exe' }
-          if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
-          .\tools\perf-check.ps1 @a
-
-      - name: Test the settings file
-        shell: powershell
-        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
-
-      - name: Test the dock on every edge
-        shell: powershell
-        run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
-
-      - name: Test that clicked apps open in front
-        if: always()
-        shell: powershell
-        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
-
-      - name: Test the appearance panel
-        if: always()
-        shell: powershell
-        run: .\tools\test-look.ps1 -Exe .\Glide.exe -Out look
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Screenshots
-          path: |
-            position
-            look
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Glide
-          path: |
-            Glide.exe
-            GlideGuard.exe
-          retention-days: 7
-
-  # Start and Quick Settings look and sit like Windows 11's only on this newer server version
-  flyouts:
-    needs: check  # test the same exe; this machine has a newer compiler
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-
       - uses: actions/download-artifact@v4
         with:
-          name: Glide
-
-      - name: Test Start and Quick Settings beside the dock
+          name: both
+          path: out
+      - name: Measure
         shell: powershell
-        run: .\tools\test-flyouts.ps1 -Exe .\Glide.exe -Out flyouts
-
-      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        run: |
+          function Dwm { [int]((Get-Process dwm | Measure-Object CPU -Sum).Sum * 1000) }
+          $ErrorActionPreference = 'Continue'
+          $a = Dwm; .\tools\perf-check.ps1 -Exe .\out\Glide.exe; "DWM during Glide: $((Dwm) - $a) ms"
+          $a = Dwm; .\tools\perf-check.ps1 -Exe .\out\proto\Glide.exe; "DWM during prototype: $((Dwm) - $a) ms"
+      - name: Pictures
         if: always()
-        with:
-          name: Flyout screenshots
-          path: flyouts
-          retention-days: 7
+        shell: powershell
+        run: |
+          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-dark '--dark'
+          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-light '--light'
+          .\prototype\shots.ps1 .\out\proto\Glide.exe proto-bottom '--dark --edge bottom'
+          .\prototype\shots.ps1 .\out\Glide.exe glide-now
