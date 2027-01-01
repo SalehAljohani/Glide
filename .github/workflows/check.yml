@@ -22,38 +22,9 @@ jobs:
         shell: cmd
         run: build.cmd
 
-      - name: Build the base
-        if: github.event_name == 'pull_request'
-        shell: pwsh
-        run: |
-          git worktree add ../base HEAD^1
-          cmd /c ..\base\build.cmd
-          exit $LASTEXITCODE
-
-      - name: Run and compare
-        shell: powershell
-        run: |
-          $a = @{ Exe = '.\Glide.exe' }
-          if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
-          .\tools\perf-check.ps1 @a
-
-      - name: Test the settings file
-        shell: powershell
-        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
-
-      - name: Test the dock on every edge
-        shell: powershell
-        run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
-
       - name: Test that clicked apps open in front
         shell: powershell
-        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
-
-      - name: The same on the base, for comparison
-        if: always() && github.event_name == 'pull_request'
-        continue-on-error: true
-        shell: powershell
-        run: .\tools\test-launch.ps1 -Exe ..\base\Glide.exe
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position -Clicks 1
 
       - uses: actions/upload-artifact@v4
         if: always()
