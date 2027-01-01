@@ -4,6 +4,8 @@ name: Check
 
 on:
   pull_request:
+  push:
+    branches: [main]  # two pull requests can each pass and still break each other once both are merged
   workflow_dispatch:
 
 permissions:
@@ -44,6 +46,11 @@ jobs:
       - name: Test the dock on every edge
         shell: powershell
         run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
+
+      - name: Test that clicked apps open in front
+        if: always()
+        shell: powershell
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
 
       - name: Test the appearance panel
         if: always()
