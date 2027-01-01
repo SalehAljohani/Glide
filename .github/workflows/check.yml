@@ -76,13 +76,9 @@ jobs:
         shell: powershell
         run: .\tools\test-flyouts.ps1 -Exe .\Glide.exe -Out flyouts
 
-      - name: TEMPORARY pictures in the log
+      - uses: actions/upload-artifact@v4
         if: always()
-        shell: powershell
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          Get-ChildItem flyouts\*.png | ForEach-Object {
-            $b = [System.Drawing.Image]::FromFile($_.FullName); $t = New-Object System.Drawing.Bitmap $b, 640, ([int](640 * $b.Height / $b.Width))
-            $m = New-Object IO.MemoryStream; $t.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            "IMG $($_.BaseName -replace ' ', '_') $([Convert]::ToBase64String($m.ToArray()))"
-          }
+        with:
+          name: Flyout screenshots
+          path: flyouts
+          retention-days: 7
