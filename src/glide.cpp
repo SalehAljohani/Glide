@@ -1268,7 +1268,10 @@ static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
             wstring s = std::to_wstring(n);
             TFont* f = GetFont(1, S(9.5f));
             float w = std::max(S(14), TextWidth(g, s, f) + S(4)), h = S(14);
-            RectF b(R(box.GetRight() - w / 2), R(box.Y - S(5)), w, h);
+            float x = box.GetRight() - w / 2;
+            // in a row this is the group's last control: keep the badge clear of the group's rounded corner
+            if (!IsColumn(gCfg.edge)) x = std::min(x, cx + it.len / 2 - w);
+            RectF b(R(x), R(box.Y - S(5)), w, h);
             FillRound(g, gAccent, b, h / 2);
             Txt(g, s, b, f, gOnAccent, StringAlignmentCenter, StringAlignmentCenter);
         }
