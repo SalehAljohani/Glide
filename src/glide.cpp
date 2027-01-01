@@ -33,6 +33,7 @@ namespace Gdiplus { using std::max; using std::min; }
 #include "tray.h"
 #include "icons.h"
 #include "edge.h"
+#include "theme.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -66,7 +67,8 @@ enum : UINT { WM_APP_HIDETB = WM_APP + 1, WM_APP_SHOW, WM_APP_SYS, WM_APP_TRAY, 
 // ------------------------------------------------------------------ basics
 static HINSTANCE gInst;
 static DWORD gSelfPid;
-static float gScale = 1.f;   // of the screen the dock is on
+static float gScale = 1.f;   // of the screen the dock is on, times the chosen size
+static float gDpi = 1.f;     // of that screen alone
 static RECT gMon;            // that screen
 static HWND gDock, gDockGlass, gPop, gPopGlass, gNotch;
 static UINT gShellMsg, gTaskbarCreated;
@@ -86,9 +88,12 @@ static void Open(const wchar_t* what, const wchar_t* args = nullptr) { ShellExec
 
 // ------------------------------------------------------------------ config
 struct Config {
-    int iconSize = 44, hoverZoom = 116, showDelay = 80, hideDelay = 350, theme = 0;
+    int size = 100, hoverZoom = 116, showDelay = 80, hideDelay = 350, theme = 0;
     bool previews = true, hideTaskbar = true, allScreens = true;
     Edge edge = Edge::Right;
+    theme::Material material = theme::Material::Glass;
+    wstring accent = L"Windows";   // a name from theme::kAccents, or #rrggbb
+    wstring font;                  // a font family; empty: the Windows one
     vector<wstring> pins;
 };
 static Config gCfg;
@@ -101,10 +106,18 @@ static wstring KnownFolder(REFKNOWNFOLDERID id) {
     return r;
 }
 static int CfgInt(const wchar_t* k, int def) { return (int)GetPrivateProfileIntW(L"Dock", k, def, gCfgPath.c_str()); }
+static wstring CfgStr(const wchar_t* k) {
+    wchar_t v[128];
+    GetPrivateProfileStringW(L"Dock", k, L"", v, ARRAYSIZE(v), gCfgPath.c_str());
+    return v;
+}
 static void CfgPut(const wchar_t* sec, const wstring& k, const wstring& v) { WritePrivateProfileStringW(sec, k.c_str(), v.c_str(), gCfgPath.c_str()); }
 
 static void SaveConfig() {
-    CfgPut(L"Dock", L"IconSize", std::to_wstring(gCfg.iconSize));
+    CfgPut(L"Dock", L"Size", std::to_wstring(gCfg.size));
+    CfgPut(L"Dock", L"Material", theme::kMaterialNames[(int)gCfg.material]);
+    CfgPut(L"Dock", L"Accent", gCfg.accent);
+    CfgPut(L"Dock", L"Font", gCfg.font);
     CfgPut(L"Dock", L"HoverZoom", std::to_wstring(gCfg.hoverZoom));
     CfgPut(L"Dock", L"ShowDelay", std::to_wstring(gCfg.showDelay));
     CfgPut(L"Dock", L"HideDelay", std::to_wstring(gCfg.hideDelay));
@@ -149,18 +162,25 @@ static void LoadConfig() {
             if (f != INVALID_HANDLE_VALUE) { WORD bom = 0xFEFF; DWORD w; WriteFile(f, &bom, 2, &w, nullptr); CloseHandle(f); }
         } else {
             CfgPut(L"Dock", L"HoverZoom", L"116");   // the old defaults magnified much more and used a size icons are not drawn at
-            CfgPut(L"Dock", L"IconSize", L"44");
+            WritePrivateProfileStringW(L"Dock", L"IconSize", nullptr, gCfgPath.c_str());
         }
     }
     gCfg = Config();
-    gCfg.iconSize = std::clamp(CfgInt(L"IconSize", 44), 24, 96);
-    // the menu used to offer 32 / 48 / 64, which felt too far apart: move those saved choices to the new steps,
-    // once, so the same numbers typed into the settings file later are kept
-    if (CfgInt(L"Version", 0) < 1) {
-        if (gCfg.iconSize == 32) gCfg.iconSize = 36; else if (gCfg.iconSize == 48) gCfg.iconSize = 44; else if (gCfg.iconSize == 64) gCfg.iconSize = 56;
-        CfgPut(L"Dock", L"IconSize", std::to_wstring(gCfg.iconSize));
-        CfgPut(L"Dock", L"Version", L"1");
+    // Up to version 1 only the icons had a size. Now one size, in per cent, scales everything: carry the old choice over once.
+    int version = CfgInt(L"Version", 0);
+    if (version < 2) {
+        int icon = CfgInt(L"IconSize", 0);
+        if (version < 1) icon = icon == 32 ? 36 : icon == 48 ? 44 : icon == 64 ? 56 : icon;   // the first menu's steps
+        int size = icon <= 0 ? 100 : icon == 44 ? 115 : icon == 56 ? 130 : (int)lroundf(icon / 36.f * 20) * 5;
+        if (!CfgInt(L"Size", 0)) CfgPut(L"Dock", L"Size", std::to_wstring(size));
+        WritePrivateProfileStringW(L"Dock", L"IconSize", nullptr, gCfgPath.c_str());
+        CfgPut(L"Dock", L"Version", L"2");
     }
+    gCfg.size = std::clamp(CfgInt(L"Size", 100), 70, 200);
+    wstring material = CfgStr(L"Material");
+    for (int k = 0; k < (int)ARRAYSIZE(theme::kMaterialNames); k++) if (EqI(material, theme::kMaterialNames[k])) gCfg.material = (theme::Material)k;
+    if (wstring a = CfgStr(L"Accent"); !a.empty()) gCfg.accent = a;
+    gCfg.font = CfgStr(L"Font");
     gCfg.hoverZoom = std::clamp(CfgInt(L"HoverZoom", 116), 100, 160);
     gCfg.showDelay = std::clamp(CfgInt(L"ShowDelay", 80), 0, 2000);
     gCfg.hideDelay = std::clamp(CfgInt(L"HideDelay", 350), 0, 5000);
@@ -182,21 +202,26 @@ static void LoadConfig() {
 
 // ------------------------------------------------------------------ theme
 static bool gDark = true;
-static Color gAccent(255, 96, 170, 255);
-static Color gOnAccent(255, 0, 0, 0);
+static theme::Look gLook;
+static Color C(theme::Rgba c) { return Color(c.a, c.r, c.g, c.b); }
 
 static DWORD RegDword(const wchar_t* key, const wchar_t* val, DWORD def) {
     DWORD v = 0, sz = sizeof v;
     return RegGetValueW(HKEY_CURRENT_USER, key, val, RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS ? v : def;
 }
+static theme::Rgba AccentBase(const wstring& accent) {
+    for (auto& p : theme::kAccents) if (p.base.a && EqI(accent, p.name)) return p.base;
+    if (accent.size() == 7 && accent[0] == L'#') {
+        wchar_t* end;
+        unsigned long v = wcstoul(accent.c_str() + 1, &end, 16);
+        if (!*end) return { (BYTE)(v >> 16), (BYTE)(v >> 8), (BYTE)v, 255 };
+    }
+    DWORD a = RegDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFD77800);
+    return { (BYTE)a, (BYTE)(a >> 8), (BYTE)(a >> 16), 255 };
+}
 static void LoadTheme() {
     gDark = gCfg.theme == 1 || (gCfg.theme == 0 && RegDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"SystemUsesLightTheme", 0) == 0);
-    DWORD a = RegDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFD77800);
-    int r = a & 255, g = (a >> 8) & 255, b = (a >> 16) & 255;
-    if (gDark) { r += (255 - r) * 2 / 5; g += (255 - g) * 2 / 5; b += (255 - b) * 2 / 5; }
-    gAccent = Color(255, (BYTE)r, (BYTE)g, (BYTE)b);
-    float lum = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255.f;
-    gOnAccent = lum > 0.55f ? Color(235, 0, 0, 0) : Color(255, 255, 255, 255);   // like Windows: dark text on light accents
+    gLook = theme::MakeLook(gCfg.material, gDark, AccentBase(gCfg.accent));
     // Undocumented but stable since 1903: makes our context menus follow dark mode.
     typedef int(WINAPI * SetPreferredAppMode)(int);
     typedef void(WINAPI * FlushMenuThemes)();
@@ -207,10 +232,11 @@ static void LoadTheme() {
         if (fmt) fmt();
     }
 }
-static Color Fg(BYTE a = 255) { return gDark ? Color(a, 255, 255, 255) : Color(a, 22, 22, 26); }
-static Color TileColor() { return gDark ? Color(26, 255, 255, 255) : Color(18, 0, 0, 0); }
-static Color HoverColor() { return gDark ? Color(30, 255, 255, 255) : Color(22, 0, 0, 0); }
-static Color AccentText() { return gDark ? gAccent : Color(255, (BYTE)(gAccent.GetR() * 3 / 4), (BYTE)(gAccent.GetG() * 3 / 4), (BYTE)(gAccent.GetB() * 3 / 4)); }
+static Color Text() { return C(gLook.text); }
+static Color Text2() { return C(gLook.text2); }   // second lines, hints
+static Color Off() { return C(gLook.off); }       // switched off, unavailable
+static Color Hover() { return C(gLook.hover); }
+static Color Accent() { return C(gLook.accent); }
 
 struct ACCENTPOLICY { int state, flags; DWORD color; int anim; };
 struct WINCOMPATTR { int attr; void* data; SIZE_T size; };
@@ -225,13 +251,21 @@ static void StyleGlass(HWND h) {
     COLORREF bc = DWMWA_COLOR_NONE;
     DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &bc, sizeof bc);
     if (swca) {
-        // ACCENT_ENABLE_ACRYLICBLURBEHIND: the only blur that still works for never-activated popups
-        ACCENTPOLICY ap = { 4, 2, gDark ? 0x8C1E1A1Au : 0xA8F4F2F2u, 0 };
+        // 4, ACCENT_ENABLE_ACRYLICBLURBEHIND: the only blur that still works for never-activated popups
+        // 1, ACCENT_ENABLE_GRADIENT: a plain colour
+        const theme::Rgba t = gLook.tint;
+        ACCENTPOLICY ap = { gCfg.material == theme::Material::Solid ? 1 : 4, 2, (DWORD)t.a << 24 | (DWORD)t.b << 16 | (DWORD)t.g << 8 | t.r, 0 };
         WINCOMPATTR d = { 19, &ap, sizeof ap };
+        // a window that is already blurred keeps its old colour when only the colour changes, so switch the blur off first
+        ACCENTPOLICY none = {};
+        WINCOMPATTR off = { 19, &none, sizeof none };
+        swca(h, &off);
         swca(h, &d);
     }
 }
-static float GlassRadius() { return S(8); }   // DWMWCP_ROUND: 8 px at 100% scale, scaled with the window's DPI
+static float GlassRadius() { return 8 * gDpi; }   // DWMWCP_ROUND: 8 px at 100% scale, scaled with the window's DPI only
+static float CardRadius() { return theme::Inner(GlassRadius(), S(theme::kPanelPad)); }
+static float RowRadius() { return theme::Inner(CardRadius(), S(theme::kInset)); }
 
 // ------------------------------------------------------------------ drawing helpers
 struct Surface {
@@ -313,20 +347,22 @@ static bool TextTarget() {
 }
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
+static bool HasFont(const wchar_t* family) {
+    IDWriteFontCollection* fc = nullptr;
+    if (!TextInit() || FAILED(gDW->GetSystemFontCollection(&fc))) return false;
+    UINT32 idx; BOOL ok = FALSE;
+    fc->FindFamilyName(family, &idx, &ok);
+    fc->Release();
+    return ok != FALSE;
+}
 // fam 0 = text, 1 = semibold; px is in device pixels (the targets run at 96 DPI, so DIPs are pixels)
 static TFont* GetFont(int fam, float px) {
     px = std::max(1.f, roundf(px));   // whole-pixel sizes hint cleanly; fractional ones look soft
     for (auto* e : gFonts) if (e->fam == fam && fabsf(e->px - px) < 0.01f) return e;
     TFont* f = new TFont{ fam, px, nullptr };
     if (TextInit()) {
-        const wchar_t* name = L"Segoe UI Variable Text";   // Windows 11; Segoe UI everywhere else
-        IDWriteFontCollection* fc = nullptr;
-        if (SUCCEEDED(gDW->GetSystemFontCollection(&fc))) {
-            UINT32 idx; BOOL ok = FALSE;
-            fc->FindFamilyName(name, &idx, &ok);
-            if (!ok) name = L"Segoe UI";
-            fc->Release();
-        }
+        const wchar_t* name = !gCfg.font.empty() && HasFont(gCfg.font.c_str()) ? gCfg.font.c_str()
+                            : HasFont(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";   // the first is Windows 11's
         gDW->CreateTextFormat(name, nullptr, fam ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"", &f->fmt);
         if (f->fmt) {
@@ -339,6 +375,10 @@ static TFont* GetFont(int fam, float px) {
     gFonts.push_back(f);
     return f;
 }
+static TFont* Small() { return GetFont(0, S(theme::kSmall)); }
+static TFont* SmallStrong() { return GetFont(1, S(theme::kSmall)); }
+static TFont* Body() { return GetFont(0, S(theme::kBody)); }
+static TFont* BodyStrong() { return GetFont(1, S(theme::kBody)); }
 static void ClearFonts() {
     for (auto* e : gFonts) { SafeRelease(e->fmt); delete e; }
     gFonts.clear();
@@ -367,9 +407,11 @@ static void AddRound(GraphicsPath& p, const RectF& r, float rad) {
 static void FillRound(Graphics& g, const Brush* b, const RectF& r, float rad) { GraphicsPath p; AddRound(p, r, rad); g.FillPath(b, &p); }
 static void FillRound(Graphics& g, Color c, const RectF& r, float rad) { SolidBrush b(c); FillRound(g, &b, r, rad); }
 
-static void Txt(Graphics& g, const wstring& s, const RectF& r, TFont* f, const Color& c,
+static void Txt(Graphics& g, const wstring& s, RectF r, TFont* f, const Color& c,
                 StringAlignment ha = StringAlignmentNear, StringAlignment va = StringAlignmentCenter) {
     if (s.empty() || !gTextSurf || !gTextSurf->dc || !TextTarget()) return;
+    Matrix m; g.GetTransform(&m);   // Direct2D doesn't know about g's offset
+    r.Offset(m.OffsetX(), m.OffsetY());
     // the text's box, in whole pixels and clipped to the surface; D2D only copies this much in and out
     RECT bx = { (LONG)floorf(r.X), (LONG)floorf(r.Y), (LONG)ceilf(r.GetRight()), (LONG)ceilf(r.GetBottom()) };
     bx.left = std::max(bx.left, 0L); bx.top = std::max(bx.top, 0L);
@@ -944,6 +986,7 @@ static void RebuildModel() {
         add(it);
     }
     { Item t; t.kind = KTrash; t.key = L"trash"; t.name = L"Recycle Bin"; t.iconSrc = gTrashState > 0 ? L"trash:1" : L"trash:0"; add(t); }
+    { Item s; s.kind = KSep; s.key = L"sep:controls"; add(s); }
     { Item c; c.kind = KNet; c.key = L"net"; add(c); }
     { Item c; c.kind = KBt; c.key = L"bt"; add(c); }
     { Item c; c.kind = KSound; c.key = L"sound"; add(c); }
@@ -970,7 +1013,7 @@ static void RebuildModel() {
 struct Screen {
     HMONITOR mon = nullptr;
     RECT rc = {};
-    float scale = 1;
+    float dpi = 1, scale = 1;   // scale: dpi times the chosen size
     bool inner = false;   // another screen continues past the dock's edge, so the pointer doesn't stop there
     HWND edge = nullptr;  // trigger strip
 };
@@ -989,7 +1032,8 @@ static BOOL CALLBACK AddScreen(HMONITOR m, HDC, LPRECT, LPARAM lp) {
     s.mon = m; s.rc = mi.rcMonitor;
     UINT dx = 96, dy = 96;
     if (FAILED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 96;
-    s.scale = dx / 96.f;
+    s.dpi = dx / 96.f;
+    s.scale = s.dpi * gCfg.size / 100.f;
     v.insert(primary ? v.begin() : v.end(), s);
     return TRUE;
 }
@@ -1002,6 +1046,7 @@ static void SelectScreen(int i) {
     gCur = i;
     gMon = gScreens[i].rc;
     gScale = gScreens[i].scale;
+    gDpi = gScreens[i].dpi;
 }
 static bool ScreensChanged() {
     vector<Screen> now = ReadScreens();
@@ -1032,7 +1077,7 @@ static int CursorScreen() {
 }
 
 // ------------------------------------------------------------------ layout
-static float gIcon, gGap, gPad, gMargin, gPanelW, gPanelH;
+static float gIcon, gTile, gMargin, gPanelW, gPanelH;   // gIcon: the icon box, gTile: the square it sits in
 static RECT gPanelScr;   // panel rect on screen when fully shown
 static RECT gLayerScr;   // the drawing layer around it: room for the shadow, labels and bouncing icons
 static int BasePx() { return (int)gIcon; }
@@ -1045,7 +1090,7 @@ static float EdgeSpace(const Screen& s) { return (float)AlongLength(s.rc, gCfg.e
 static void ClockText(const SYSTEMTIME& st, float maxW, wstring& time, wstring& date) {
     wchar_t t[32] = {}, d[32] = {};
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 32);
-    if (maxW > 0 && TextWidth(t, GetFont(1, S(12.5f))) > maxW) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
+    if (maxW > 0 && TextWidth(t, BodyStrong()) > maxW) GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, nullptr, t, 32);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d", d, 32, nullptr);
     time = t; date = d;
 }
@@ -1057,7 +1102,7 @@ static float ClockWidth() {
         st.wYear = 2026; st.wMonth = 9; st.wDay = day; st.wHour = day % 2 ? 10 : 22; st.wMinute = 58;
         wstring t, d;
         ClockText(st, 0, t, d);
-        w = std::max({ w, TextWidth(t, GetFont(1, S(12.5f))), TextWidth(d, GetFont(0, S(10.5f))) });
+        w = std::max({ w, TextWidth(t, BodyStrong()), TextWidth(d, Small()) });
     }
     return R(w + S(8));
 }
@@ -1075,21 +1120,17 @@ static void PlaceEdges(float naturalLen) {   // naturalLen: the dock's unshrunk 
 
 static void Layout() {
     const bool column = IsColumn(gCfg.edge);
-    float icon = R(S((float)gCfg.iconSize)), len = 0, natural = 0;
+    float k = 1, pad = 0, len = 0, natural = 0;
     for (int pass = 0; pass < 2; pass++) {
-        gIcon = icon;
-        // a little roomier than before: the panel is ~1.1x the old width (44 px icons: 62 -> 68 px) so the clock has
-        // breathing room, and icons sit further apart
-        gGap = R(icon * 0.24f);
-        gPad = R(icon * 0.27f);
-        float at = gPad;
+        gIcon = R(S(theme::kIcon) * k);
+        gTile = R(S(theme::kTile) * k);
+        pad = R(S(theme::kPad) * k);
+        const float gap = R(S(theme::kGap) * k);
+        float at = pad;
         for (size_t i = 0; i < gItems.size(); i++) {
             Item& it = gItems[i];
-            it.len = it.kind == KSep ? R(icon * 0.2f) : it.kind == KClock ? (column ? R(icon * 0.84f) : ClockWidth())
-                   : IsCtl(it.kind) ? R(icon * 0.8f) : icon;
+            it.len = it.kind == KSep ? R(S(theme::kSep) * k) : it.kind == KClock && !column ? ClockWidth() : gTile;
             if (i) {
-                bool a = IsCtl(gItems[i - 1].kind), b = IsCtl(it.kind);
-                float gap = a && b ? R(S(2)) : a != b ? gGap + R(S(4)) : gGap;   // controls sit tight inside their group
                 gItems[i - 1].hit1 = at + gap / 2;
                 at += gap;
                 it.hit0 = at - gap / 2;
@@ -1097,15 +1138,15 @@ static void Layout() {
             it.pos = at;
             at += it.len;
         }
-        len = R(at + gPad);
+        len = R(at + pad);
         if (!gItems.empty()) gItems.back().hit1 = len;
         if (!pass) natural = len / gScale;
         float avail = EdgeSpace(gScreens[gCur]);
         if (len <= avail || pass) break;
-        icon = floorf(icon * avail / len);   // too many items: shrink rather than overflow
+        k = avail / len * 0.99f;   // too many items: shrink rather than overflow (a little more, for the rounding)
     }
-    gMargin = R(S(6));
-    gPanelScr = BoxAtEdge(gMon, gCfg.edge, (int)gMargin, (int)R(icon + 2 * gPad), (int)len);
+    gMargin = R(S(theme::kMargin));
+    gPanelScr = BoxAtEdge(gMon, gCfg.edge, (int)gMargin, (int)(gTile + 2 * pad), (int)len);
     gPanelW = (float)Width(gPanelScr);
     gPanelH = (float)Height(gPanelScr);
     // labels open away from the edge: beside a column they need their full width, over a row only their height,
@@ -1237,16 +1278,15 @@ static void DrawStartLogo(Graphics& g, float cx, float cy, float size, bool dim)
 static void DrawClock(Graphics& g, const PointF& c, float w) {
     SYSTEMTIME st; GetLocalTime(&st);
     wstring t, d;
-    // in a column AM/PM only shows when it leaves at least 8 px on each side; a row makes room for it
-    ClockText(st, IsColumn(gCfg.edge) ? w - S(16) : 0, t, d);
-    Txt(g, t, RectF(c.X - w / 2, c.Y - S(15), w, S(16)), GetFont(1, S(12.5f)), Fg(), StringAlignmentCenter, StringAlignmentCenter);
-    Txt(g, d, RectF(c.X - w / 2, c.Y + S(1), w, S(14)), GetFont(0, S(10.5f)), Fg(165), StringAlignmentCenter, StringAlignmentCenter);
+    // in a column AM/PM only shows when it leaves room on each side; a row makes room for it
+    ClockText(st, IsColumn(gCfg.edge) ? w - S(theme::kPad) : 0, t, d);
+    Txt(g, t, RectF(c.X - w / 2, c.Y - S(18), w, S(theme::kBodyLine)), BodyStrong(), Text(), StringAlignmentCenter);
+    Txt(g, d, RectF(c.X - w / 2, c.Y + S(1), w, S(theme::kSmallLine)), Small(), Text2(), StringAlignmentCenter);
 }
 
 static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
-    // grows with the icon size so the controls keep the same weight as the app icons
-    RectF box = IcoBox(cx, cy, R(std::min(std::max(S(20), gIcon * 0.6f), S(28))));
-    Color on = Fg(235), off = Fg(120);
+    RectF box = IcoBox(cx, cy, R(gTile * theme::kGlyph / theme::kTile));
+    Color on = Text(), off = Off();
     switch (it.kind) {
     case KNet:
         if (gNet.ethernetUp) DrawIco(g, I_Wired, box, on);
@@ -1266,14 +1306,11 @@ static void DrawCtl(Graphics& g, const Item& it, float cx, float cy) {
         size_t n = VisibleTrayCount();
         if (n) {
             wstring s = std::to_wstring(n);
-            TFont* f = GetFont(1, S(9.5f));
-            float w = std::max(S(14), TextWidth(g, s, f) + S(4)), h = S(14);
-            float x = box.GetRight() - w / 2;
-            // in a row this is the group's last control: keep the badge clear of the group's rounded corner
-            if (!IsColumn(gCfg.edge)) x = std::min(x, cx + it.len / 2 - w);
-            RectF b(R(x), R(box.Y - S(5)), w, h);
-            FillRound(g, gAccent, b, h / 2);
-            Txt(g, s, b, f, gOnAccent, StringAlignmentCenter, StringAlignmentCenter);
+            TFont* f = SmallStrong();
+            float h = S(16), w = std::max(S(18), TextWidth(g, s, f) + S(8));
+            RectF b(R(cx + gTile / 2 - w), R(cy - gTile / 2), w, h);   // the tile's top right corner
+            FillRound(g, Accent(), b, h / 2);
+            Txt(g, s, b, f, C(gLook.onAccent), StringAlignmentCenter, StringAlignmentCenter);
         }
         break;
     }
@@ -1287,22 +1324,21 @@ static void DrawItem(Graphics& g, int i, const PointF& panel) {
     PointF c = ItemCentre(it, panel);
     float cx = c.X, cy = c.Y, base = gIcon;
     if (it.kind == KSep) {
-        Pen p(Fg(gDark ? 40 : 38), S(1));
-        float half = R(base * 0.5f) / 2;
+        Pen p(C(gLook.line), R(S(1)));
+        float half = R(gTile * theme::kSepLine / theme::kTile) / 2;
         if (column) { float y = R(cy) + 0.5f; g.DrawLine(&p, cx - half, y, cx + half, y); }
         else { float x = R(cx) + 0.5f; g.DrawLine(&p, x, cy - half, x, cy + half); }
         return;
     }
-    if (it.kind == KClock) { DrawClock(g, c, column ? gPanelW : it.len); return; }
-    if (IsCtl(it.kind)) {
-        if (i == gHover) {
-            RectF b = AlignedBox(c, it.len, R(base - S(6)));
-            b.X = R(b.X); b.Y = R(b.Y);
-            FillRound(g, i == gPressed ? Fg(gDark ? 44 : 34) : HoverColor(), b, S(9));
-        }
-        DrawCtl(g, it, cx, cy);
-        return;
+    // one tile behind whatever is pointed at, and behind the app in front
+    const bool hover = i == gHover, lit = it.kind == KApp && it.active;
+    if (hover || lit) {
+        RectF b = AlignedBox(c, it.len, gTile);
+        b.X = R(b.X); b.Y = R(b.Y);
+        FillRound(g, hover && (lit || i == gPressed) ? C(gLook.press) : Hover(), b, theme::Inner(PanelRadius(), S(theme::kPad)));
     }
+    if (it.kind == KClock) { DrawClock(g, c, column ? gPanelW : it.len); return; }
+    if (IsCtl(it.kind)) { DrawCtl(g, it, cx, cy); return; }
     float sz = base * it.zoom;
     if (it.bounce > 0) {
         float t = (float)(Now() - it.bounce);
@@ -1317,20 +1353,21 @@ static void DrawItem(Graphics& g, int i, const PointF& panel) {
         if (b) DrawBitmapAt(g, b, cx, cy, sz, dim);
         else {
             RectF t(cx - sz * 0.44f, cy - sz * 0.44f, sz * 0.88f, sz * 0.88f);
-            FillRound(g, gAccent, t, t.Width * 0.22f);
-            Txt(g, it.name.substr(0, 1), t, GetFont(1, t.Width * 0.5f), gOnAccent, StringAlignmentCenter, StringAlignmentCenter);
+            FillRound(g, Accent(), t, t.Width * 0.22f);
+            Txt(g, it.name.substr(0, 1), t, GetFont(1, t.Width * 0.5f), C(gLook.onAccent), StringAlignmentCenter, StringAlignmentCenter);
         }
     }
     if ((it.kind == KApp && !it.wins.empty()) || it.attention) {
-        PointF m = TowardsEdge(c, (column ? gPanelW : gPanelH) / 2 - S(4.5f));   // between the icon and the screen edge
-        SolidBrush b(it.attention ? Color(255, 255, 160, 50) : Fg(gDark ? 215 : 170));
-        if (it.active) FillRound(g, &b, AlignedBox(m, S(12), S(3.5f)), S(3.5f) / 2);
-        else g.FillEllipse(&b, AlignedBox(m, S(4), S(4)));
+        const float d = S(theme::kMark);
+        PointF m = TowardsEdge(c, (column ? gPanelW : gPanelH) / 2 - d);   // between the icon and the screen edge
+        SolidBrush b(it.attention ? C(theme::kAttention) : it.active ? Accent() : Text());
+        if (it.active) FillRound(g, &b, AlignedBox(m, S(theme::kMarkLong), d), d / 2);
+        else g.FillEllipse(&b, AlignedBox(m, d, d));
     }
 }
 
 static wstring gPopKey;
-static int gPopKind;   // 0 none, 1 window previews, 2 folder stack, 3 control centre, 4 background apps
+static int gPopKind;   // 0 none, 1 window previews, 2 folder stack, 3 control centre, 4 background apps, 5 appearance
 
 // macOS-style tooltip: rounded bubble with a small arrow pointing at the icon
 static void DrawLabel(Graphics& g, int i, const PointF& panel) {
@@ -1338,8 +1375,8 @@ static void DrawLabel(Graphics& g, int i, const PointF& panel) {
     wstring s = LabelFor(it);
     if (s.empty()) return;
     const Edge e = gCfg.edge;
-    TFont* f = GetFont(0, S(13));
-    float w = R(std::min(TextWidth(g, s, f) + S(22), S(300))), h = R(S(28)), a = S(6), rad = S(7), d = rad * 2;
+    TFont* f = Body();
+    float w = R(std::min(TextWidth(g, s, f) + S(2 * theme::kCardPad), S(300))), h = R(S(32)), a = S(6), rad = GlassRadius(), d = rad * 2;
     PointF c = ItemCentre(it, panel);
     c.X = R(c.X); c.Y = R(c.Y);
     // clear of the panel, and of the icon when it is magnified past the panel's side
@@ -1361,11 +1398,11 @@ static void DrawLabel(Graphics& g, int i, const PointF& panel) {
     p.AddArc(b.X, o - d, d, d, 90, 90);
     if (e == Edge::Left) { PointF t[] = { { b.X, c.Y + a }, { b.X - a, c.Y }, { b.X, c.Y - a } }; p.AddLines(t, 3); }
     p.CloseFigure();
-    SolidBrush bg(gDark ? Color(242, 38, 38, 42) : Color(246, 250, 250, 251));
+    SolidBrush bg(C(gLook.surface));
     g.FillPath(&bg, &p);
-    Pen bd(gDark ? Color(50, 255, 255, 255) : Color(34, 0, 0, 0), S(1));
+    Pen bd(C(gLook.rim), S(1));
     g.DrawPath(&bd, &p);
-    Txt(g, s, RectF(b.X + S(10), b.Y, w - S(20), h), f, Fg(), StringAlignmentCenter, StringAlignmentCenter);
+    Txt(g, s, RectF(b.X + S(theme::kInset), b.Y, w - S(2 * theme::kInset), h), f, Text(), StringAlignmentCenter, StringAlignmentCenter);
 }
 
 // soft shadow outside a rounded panel plus a hairline rim (it also hides the stair-steps of the glass region)
@@ -1377,16 +1414,16 @@ static void DrawPanelFrame(Graphics& g, const RectF& pr, float rad) {
         GraphicsPath p(FillModeAlternate);
         AddRound(p, sr, rad + e);
         AddRound(p, pr, rad);
-        SolidBrush b(Color(gDark ? 16 : 9, 0, 0, 0));
+        SolidBrush b(Color(gLook.shadow, 0, 0, 0));
         g.FillPath(&b, &p);
     }
     RectF outer = pr; outer.Inflate(S(0.5f), S(0.5f));
     GraphicsPath po; AddRound(po, outer, rad + S(0.5f));
-    Pen pOut(gDark ? Color(150, 0, 0, 0) : Color(46, 0, 0, 0), S(1));
+    Pen pOut(C(gLook.edge), S(1));
     g.DrawPath(&pOut, &po);
     RectF inner = pr; inner.Inflate(-S(0.5f), -S(0.5f));
     GraphicsPath pi; AddRound(pi, inner, rad - S(0.5f));
-    Pen pIn(gDark ? Color(46, 255, 255, 255) : Color(150, 255, 255, 255), S(1));
+    Pen pIn(C(gLook.rim), S(1));
     g.DrawPath(&pIn, &pi);
 }
 
@@ -1422,14 +1459,6 @@ static void RenderDock() {
         Side(hr, gCfg.edge) = Side(RECT{ 0, 0, lw, lh }, gCfg.edge);
         g.FillRectangle(&hit, (INT)hr.left, (INT)hr.top, Width(hr), Height(hr));
         DrawPanelFrame(g, RectF(panel.X, panel.Y, gPanelW, gPanelH), PanelRadius());
-        int c0 = -1, c1 = -1;
-        for (int i = 0; i < (int)gItems.size(); i++) if (IsCtl(gItems[i].kind)) { if (c0 < 0) c0 = i; c1 = i; }
-        if (c0 >= 0) {
-            PointF a = ItemCentre(gItems[c0], panel), b = ItemCentre(gItems[c1], panel);
-            float len = gItems[c1].pos + gItems[c1].len - gItems[c0].pos;
-            PointF mid = IsColumn(gCfg.edge) ? PointF(a.X, panel.Y + gItems[c0].pos + len / 2) : PointF(panel.X + gItems[c0].pos + len / 2, b.Y);
-            FillRound(g, TileColor(), AlignedBox(mid, len + S(8), gIcon), S(12));
-        }
         for (int i = 0; i < (int)gItems.size(); i++) if (i != gHover) DrawItem(g, i, panel);
         if (gHover >= 0 && gHover < (int)gItems.size()) DrawItem(g, gHover, panel);   // the magnified one on top
         if (gHover >= 0 && gHover < (int)gItems.size() && !gMenuOpen && !(gPopKind && gPopKey == gItems[gHover].key))
@@ -1493,10 +1522,12 @@ static int gPopHover = -1;
 static bool gPopHoverClose, gPopTracking;
 static RECT gPopRect;
 static float gPopW, gPopH;
+static double gPopOpened, gPopClosed;   // when it started to slide in (0: in place), and when the last one closed
+static vector<RectF> gCards;       // the boxes behind groups of rows, found while measuring
 static double gPopLastIn;
 
 // hot regions of the control centre and the background-apps panel
-enum HotId { H_NONE, H_WIFI_TOGGLE, H_WIFI_OPEN, H_WIFI_NET, H_WIFI_MORE, H_ETH, H_BT_TOGGLE, H_BT_OPEN, H_MUTE, H_SLIDER, H_DEV, H_SOUND_OPEN, H_TRAY };
+enum HotId { H_NONE, H_WIFI_TOGGLE, H_WIFI_OPEN, H_WIFI_NET, H_WIFI_MORE, H_ETH, H_BT_TOGGLE, H_BT_OPEN, H_MUTE, H_SLIDER, H_DEV, H_SOUND_OPEN, H_TRAY, H_LOOK };
 struct Hot { RectF r; int id, arg; };
 static vector<Hot> gHots;
 static int gHotId, gHotArg;
@@ -1521,11 +1552,14 @@ static void ClearPopRows() {
 }
 static void ClosePopup() {
     if (!gPopKind) return;
+    gPopClosed = Now();
     ClearPopRows();
+    gCards.clear();
     ShowWindow(gPop, SW_HIDE);
     ShowWindow(gPopGlass, SW_HIDE);
     gPopKind = 0; gPopKey.clear(); gPopHover = -1;
     gHots.clear(); gHotId = gHotArg = 0;
+    gPopOpened = 0;
     if (gSliderDrag) { gSliderDrag = false; ReleaseCapture(); }
     KillTimer(gDock, T_POPCHECK);
     gPopSurf.Free();
@@ -1534,140 +1568,172 @@ static void ClosePopup() {
 }
 
 static void CircleButton(Graphics& g, const RectF& r, bool on, int ico, bool hover) {
-    SolidBrush b(on ? gAccent : hover ? Fg(gDark ? 40 : 30) : TileColor());
+    SolidBrush b(on ? Accent() : hover ? C(gLook.press) : Hover());
     g.FillEllipse(&b, r);
-    DrawIco(g, ico, IcoBox(r.X + r.Width / 2, r.Y + r.Height / 2, R(S(20))), on ? gOnAccent : Fg(230));
+    DrawIco(g, ico, IcoBox(r.X + r.Width / 2, r.Y + r.Height / 2, R(S(18))), on ? C(gLook.onAccent) : Text());
 }
 static void Toggle(Graphics& g, const RectF& r, bool on, bool hover) {
     GraphicsPath p; AddRound(p, r, r.Height / 2);
     float cy = r.Y + r.Height / 2;
     if (on) {
-        SolidBrush b(gAccent); g.FillPath(&b, &p);
-        float d = r.Height - S(hover ? 6 : 8);
-        SolidBrush k(gOnAccent); g.FillEllipse(&k, r.GetRight() - S(4) - d - (hover ? 0.f : S(1)), cy - d / 2, d, d);
+        SolidBrush b(Accent()); g.FillPath(&b, &p);
+        float d = r.Height - S(hover ? 6.f : 8.f);
+        SolidBrush k(C(gLook.onAccent)); g.FillEllipse(&k, r.GetRight() - S(4) - d - (hover ? 0.f : S(1)), cy - d / 2, d, d);
     } else {
-        if (hover) { SolidBrush hb(HoverColor()); g.FillPath(&hb, &p); }
-        Pen pen(Fg(170), S(1)); g.DrawPath(&pen, &p);
-        float d = r.Height - S(hover ? 8 : 10);
-        SolidBrush k(Fg(210)); g.FillEllipse(&k, r.X + S(5) - (hover ? S(1) : 0.f), cy - d / 2, d, d);
+        if (hover) { SolidBrush hb(Hover()); g.FillPath(&hb, &p); }
+        Pen pen(Text2(), S(1)); g.DrawPath(&pen, &p);
+        float d = r.Height - S(hover ? 8.f : 10.f);
+        SolidBrush k(Text2()); g.FillEllipse(&k, r.X + S(5) - (hover ? S(1) : 0.f), cy - d / 2, d, d);
     }
 }
 
+// Lays out a panel as cards of rows. Every row has the same three columns: a lead (round button, icon or tick),
+// text, and something at the right end, so all text in all panels starts on one line.
+struct PanelLayout {
+    Graphics* g;   // null while only measuring
+    float y, x0, x1, tx, top = 0;
+    explicit PanelLayout(Graphics* gp) : g(gp) {
+        gHots.clear();
+        if (!g) gCards.clear();
+        gPopW = R(S(theme::kPanelWidth));
+        y = S(theme::kPanelPad);
+        x0 = S(theme::kPanelPad + theme::kCardPad);
+        x1 = gPopW - x0;
+        tx = x0 + S(theme::kLead + theme::kCardPad);
+    }
+    float LeadX() const { return x0 + S(theme::kLead) / 2; }
+    void Begin() { top = y; y += S(theme::kInset); }
+    void End() {
+        y += S(theme::kInset);
+        const float pad = S(theme::kPanelPad);
+        if (!g) gCards.push_back(RectF(pad, top, gPopW - 2 * pad, y - top));
+        y += pad;
+    }
+    void Finish() { gPopH = R(y); }
+    RectF Row(float h) const { float x = S(theme::kPanelPad + theme::kInset); return RectF(x, y, gPopW - 2 * x, h); }
+    bool Hit(const RectF& r, int id, int arg = 0) { gHots.push_back({ r, id, arg }); return HotIs(id, arg); }
+    bool HitRow(float h, int id, int arg = 0) {
+        RectF r = Row(h);
+        bool on = Hit(r, id, arg);
+        if (on && g) FillRound(*g, Hover(), r, RowRadius());
+        return on;
+    }
+    void Heading(const wstring& s, const wstring& right = L"") {
+        const float h = S(32);
+        if (g) {
+            Txt(*g, s, RectF(x0, y, x1 - x0, h), BodyStrong(), Text());
+            if (!right.empty()) Txt(*g, right, RectF(x0, y, x1 - x0, h), Small(), Text2(), StringAlignmentFar);
+        }
+        y += h + S(theme::kInset);
+    }
+};
+
 // One function lays out and paints the control centre, so hit areas always match what is drawn.
 static void PaintControl(Graphics* gp) {
-    gHots.clear();
-    float W = gPopW = R(S(320)), pad = S(14), x0 = pad, x1 = W - pad, y = S(10);
-    TFont* fTitle = GetFont(1, S(13.5f));
-    TFont* fSub = GetFont(0, S(12));
-    TFont* fRow = GetFont(0, S(13));
-    auto hot = [&](const RectF& r, int id, int arg = 0) { gHots.push_back({ r, id, arg }); return HotIs(id, arg); };
-    auto hoverBg = [&](const RectF& r) { if (gp) FillRound(*gp, HoverColor(), r, S(7)); };
-    auto divider = [&] {
-        y += S(6);
-        if (gp) { Pen p(Fg(gDark ? 26 : 30), S(1)); gp->DrawLine(&p, x0, R(y) + 0.5f, x1, R(y) + 0.5f); }
-        y += S(7);
-    };
+    PanelLayout p(gp);
+    const float row = S(theme::kRow), tall = S(theme::kRowTall);
+    const int bt = RadioGet(RADIO_BT);
+    // up to six networks and six devices, fewer when the screen is too short for them at this size
+    int nets = gNet.hasWifi && gNet.wifiOn ? std::clamp((int)gNets.size(), 1, 6) : 0, devs = std::min((int)gDevs.size(), 6);
+    {
+        const int talls = gNet.hasWifi + gNet.hasEthernet + (bt != -1) + 1, cards = gNet.hasWifi + (gNet.hasEthernet || bt != -1) + 1;
+        const int room = Height(gMon) - 2 * (int)gMargin - (IsColumn(gCfg.edge) ? 0 : (int)(gPanelH + gMargin));
+        const int links = 1 + (nets > 0);
+        const int fit = (int)((room - S(theme::kPanelPad) - talls * tall - cards * S(theme::kPanelPad + 2 * theme::kInset)) / row) - links;
+        while (nets + devs > fit && (nets > 1 || devs > 1)) if (nets > devs) nets--; else devs--;
+    }
     auto header = [&](int ico, bool on, const wstring& title, const wstring& sub, int openId, int toggleId, int toggleState) {
-        RectF tg(x1 - S(40), y + S(16), S(40), S(20));
-        RectF open(x0 - S(6), y + S(2), (toggleId ? tg.X - S(10) : x1 + S(6)) - (x0 - S(6)), S(48));
-        bool ho = openId && hot(open, openId);
-        bool ht = toggleId && toggleState >= 0 && hot(RectF(tg.X - S(6), tg.Y - S(8), tg.Width + S(12), tg.Height + S(16)), toggleId);
+        RectF tg(p.x1 - S(40), p.y + (tall - S(20)) / 2, S(40), S(20)), open = p.Row(tall);
+        if (toggleId) open.Width = tg.X - S(theme::kPanelPad) - open.X;
+        bool ho = p.Hit(open, openId);
+        bool ht = toggleId && toggleState >= 0 && p.Hit(RectF(tg.X - S(6), p.y, tg.Width + S(12), tall), toggleId);
         if (gp) {
-            if (ho) hoverBg(open);
-            CircleButton(*gp, RectF(x0, y + S(8), S(36), S(36)), on, ico, false);
-            float tw = (toggleId ? tg.X - S(8) : x1) - (x0 + S(48));
-            Txt(*gp, title, RectF(x0 + S(48), y + S(8), tw, S(19)), fTitle, Fg());
-            Txt(*gp, sub, RectF(x0 + S(48), y + S(27), tw, S(17)), fSub, Fg(150));
+            if (ho) FillRound(*gp, Hover(), open, RowRadius());
+            const float d = S(theme::kLead);
+            CircleButton(*gp, RectF(p.x0, p.y + (tall - d) / 2, d, d), on, ico, false);
+            float tw = (toggleId ? tg.X - S(theme::kCardPad) : p.x1) - p.tx, y = p.y + (tall - S(theme::kBodyLine + theme::kSmallLine)) / 2;
+            Txt(*gp, title, RectF(p.tx, y, tw, S(theme::kBodyLine)), BodyStrong(), Text());
+            Txt(*gp, sub, RectF(p.tx, y + S(theme::kBodyLine), tw, S(theme::kSmallLine)), Small(), Text2());
             if (toggleId && toggleState >= 0) Toggle(*gp, tg, toggleState == 1, ht);
         }
-        y += S(52);
+        p.y += tall;
+    };
+    auto link = [&](const wchar_t* s, int id) {
+        p.HitRow(row, id);
+        if (gp) Txt(*gp, s, RectF(p.tx, p.y, p.x1 - p.tx, row), Body(), Accent());
+        p.y += row;
     };
 
     if (gNet.hasWifi) {
+        p.Begin();
         header(gNet.wifiOn ? I_Wifi1 : I_WifiOff, gNet.wifiOn, L"Wi-Fi",
                !gNet.wifiOn ? L"Off" : gNet.wifiConnected ? gNet.ssid : L"Not connected", H_WIFI_OPEN, H_WIFI_TOGGLE, gNet.wifiOn ? 1 : 0);
         if (gNet.wifiOn) {
-            size_t n = std::min<size_t>(gNets.size(), 6);
-            for (size_t i = 0; i < n; i++) {
+            const int n = std::min((int)gNets.size(), nets);
+            for (int i = 0; i < n; i++) {
                 const WifiNetwork& w = gNets[i];
-                RectF r(x0 - S(6), y, x1 - x0 + S(12), S(34));
-                bool h = hot(r, H_WIFI_NET, (int)i);
+                p.HitRow(row, H_WIFI_NET, i);
                 if (gp) {
-                    if (h) hoverBg(r);
-                    DrawSignal(*gp, w.signal, IcoBox(x0 + S(14), y + S(17), R(S(20))), Fg(225));
-                    Txt(*gp, w.ssid, RectF(x0 + S(36), y, x1 - x0 - S(90), S(34)), fRow, w.connected ? Fg() : Fg(225));
-                    if (w.secure) DrawIco(*gp, I_Lock, IcoBox(x1 - S(36), y + S(17), R(S(16))), Fg(120));
-                    if (w.connected) DrawIco(*gp, I_Check, IcoBox(x1 - S(10), y + S(17), R(S(20))), AccentText());
+                    const float cy = p.y + row / 2;
+                    DrawSignal(*gp, w.signal, IcoBox(p.LeadX(), cy, R(S(theme::kGlyph))), Text());
+                    Txt(*gp, w.ssid, RectF(p.tx, p.y, p.x1 - p.tx - S(48), row), Body(), Text());
+                    if (w.secure) DrawIco(*gp, I_Lock, IcoBox(p.x1 - S(36), cy, R(S(16))), Off());
+                    if (w.connected) DrawIco(*gp, I_Check, IcoBox(p.x1 - S(10), cy, R(S(theme::kGlyph))), Accent());
                 }
-                y += S(34);
+                p.y += row;
             }
-            if (!n) { if (gp) Txt(*gp, L"Looking for networks\u2026", RectF(x0 + S(36), y, x1 - x0 - S(36), S(34)), fRow, Fg(130)); y += S(34); }
-            RectF more(x0 - S(6), y, x1 - x0 + S(12), S(30));
-            bool h = hot(more, H_WIFI_MORE);
-            if (gp) {
-                if (h) hoverBg(more);
-                Txt(*gp, L"More Wi-Fi settings", RectF(x0 + S(36), y, x1 - x0 - S(36), S(30)), fSub, AccentText());
-            }
-            y += S(30);
+            if (!n) { if (gp) Txt(*gp, L"Looking for networks\u2026", RectF(p.tx, p.y, p.x1 - p.tx, row), Body(), Text2()); p.y += row; }
+            link(L"More Wi-Fi settings", H_WIFI_MORE);
         }
-        divider();
+        p.End();
     }
-    if (gNet.hasEthernet) {
-        wstring sp = Speed(gNet.ethernetSpeed);
-        header(gNet.ethernetUp ? I_Wired : I_Unplugged, gNet.ethernetUp, L"Ethernet",
-               gNet.ethernetUp ? (sp.empty() ? L"Connected" : L"Connected  \u00B7  " + sp) : L"Cable unplugged", H_ETH, 0, -1);
-        divider();
-    }
-    int bt = RadioGet(RADIO_BT);
-    if (bt != -1) {
-        header(bt == 0 ? I_BtOff : I_Bt, bt == 1, L"Bluetooth", bt == 1 ? L"On" : bt == 0 ? L"Off" : L"\u2026", H_BT_OPEN, H_BT_TOGGLE, bt);
-        divider();
+    if (gNet.hasEthernet || bt != -1) {
+        p.Begin();
+        if (gNet.hasEthernet) {
+            wstring sp = Speed(gNet.ethernetSpeed);
+            header(gNet.ethernetUp ? I_Wired : I_Unplugged, gNet.ethernetUp, L"Ethernet",
+                   gNet.ethernetUp ? (sp.empty() ? L"Connected" : L"Connected  \u00B7  " + sp) : L"Cable unplugged", H_ETH, 0, -1);
+        }
+        if (bt != -1) header(bt == 0 ? I_BtOff : I_Bt, bt == 1, L"Bluetooth", bt == 1 ? L"On" : bt == 0 ? L"Off" : L"\u2026", H_BT_OPEN, H_BT_TOGGLE, bt);
+        p.End();
     }
 
     // sound
-    if (gp) Txt(*gp, L"Sound", RectF(x0, y, x1 - x0, S(22)), fTitle, Fg());
-    y += S(26);
+    p.Begin();
     {
-        RectF mute(x0 + S(2), y + S(4), S(32), S(32));
-        bool hm = hot(mute, H_MUTE);
-        float tx = x0 + S(50), tw = x1 - S(40) - tx, cy = y + S(20);
-        gSliderTrack = RectF(tx, cy - S(2), tw, S(4));
-        bool hs = hot(RectF(tx - S(10), y, tw + S(20), S(40)), H_SLIDER) || gSliderDrag;
+        const float d = S(theme::kLead), cy = p.y + tall / 2;
+        RectF mute(p.x0, cy - d / 2, d, d);
+        bool hm = p.Hit(mute, H_MUTE);
+        float tw = p.x1 - S(44) - p.tx;
+        gSliderTrack = RectF(p.tx, cy - S(2), tw, S(4));
+        bool hs = p.Hit(RectF(p.tx - S(10), p.y, tw + S(20), tall), H_SLIDER) || gSliderDrag;
         if (gp) {
             Graphics& g = *gp;
             int ico = !gAud.ok || gAud.muted ? I_SpkMute : gAud.volume < 0.01f ? I_Spk0 : gAud.volume < 0.5f ? I_Spk1 : I_Spk2;
-            if (hm) { SolidBrush hb(HoverColor()); g.FillEllipse(&hb, mute); }
-            DrawIco(g, ico, IcoBox(mute.X + mute.Width / 2, mute.Y + mute.Height / 2, R(S(20))), Fg(230));
+            CircleButton(g, mute, false, ico, hm);
             float v = gAud.ok ? gAud.volume : 0;
-            FillRound(g, Fg(gDark ? 60 : 50), gSliderTrack, S(2));
-            if (gAud.ok && !gAud.muted) FillRound(g, gAccent, RectF(tx, cy - S(2), std::max(S(4), tw * v), S(4)), S(2));
-            float kx = tx + tw * v, kd = S(18), id = hs ? S(12) : S(10);
-            SolidBrush kb(gDark ? Color(255, 69, 69, 72) : Color(255, 255, 255, 255));
+            FillRound(g, C(gLook.track), gSliderTrack, S(2));
+            if (gAud.ok && !gAud.muted) FillRound(g, Accent(), RectF(p.tx, cy - S(2), std::max(S(4), tw * v), S(4)), S(2));
+            float kx = p.tx + tw * v, kd = S(18), id = hs ? S(12) : S(10);
+            SolidBrush kb(C(gLook.surface));
             g.FillEllipse(&kb, kx - kd / 2, cy - kd / 2, kd, kd);
-            Pen kp(Fg(gDark ? 40 : 46), S(1)); g.DrawEllipse(&kp, kx - kd / 2, cy - kd / 2, kd, kd);
-            SolidBrush ki(gAud.muted ? Fg(150) : gAccent); g.FillEllipse(&ki, kx - id / 2, cy - id / 2, id, id);
-            Txt(g, gAud.ok ? std::to_wstring((int)lroundf(v * 100)) : L"\u2013", RectF(x1 - S(34), y, S(34), S(40)), fRow, Fg(200), StringAlignmentFar);
+            Pen kp(C(gLook.track), S(1)); g.DrawEllipse(&kp, kx - kd / 2, cy - kd / 2, kd, kd);
+            SolidBrush ki(gAud.muted ? Off() : Accent()); g.FillEllipse(&ki, kx - id / 2, cy - id / 2, id, id);
+            Txt(g, gAud.ok ? std::to_wstring((int)lroundf(v * 100)) : L"\u2013", RectF(p.x1 - S(34), p.y, S(34), tall), Body(), Text2(), StringAlignmentFar);
         }
-        y += S(42);
+        p.y += tall;
     }
-    for (size_t i = 0; i < gDevs.size() && i < 6; i++) {
-        RectF r(x0 - S(6), y, x1 - x0 + S(12), S(32));
-        bool h = hot(r, H_DEV, (int)i);
+    for (int i = 0; i < devs; i++) {
+        p.HitRow(row, H_DEV, i);
         if (gp) {
-            if (h) hoverBg(r);
-            if (gDevs[i].isDefault) DrawIco(*gp, I_Check, IcoBox(x0 + S(14), y + S(16), R(S(20))), AccentText());
-            Txt(*gp, gDevs[i].name, RectF(x0 + S(36), y, x1 - x0 - S(36), S(32)), fSub, gDevs[i].isDefault ? Fg() : Fg(200));
+            if (gDevs[i].isDefault) DrawIco(*gp, I_Check, IcoBox(p.LeadX(), p.y + row / 2, R(S(theme::kGlyph))), Accent());
+            Txt(*gp, gDevs[i].name, RectF(p.tx, p.y, p.x1 - p.tx, row), Body(), gDevs[i].isDefault ? Text() : Text2());
         }
-        y += S(32);
+        p.y += row;
     }
-    RectF ss(x0 - S(6), y, x1 - x0 + S(12), S(30));
-    bool hs = hot(ss, H_SOUND_OPEN);
-    if (gp) {
-        if (hs) hoverBg(ss);
-        Txt(*gp, L"Sound settings", RectF(x0 + S(36), y, x1 - x0 - S(36), S(30)), fSub, AccentText());
-    }
-    y += S(30) + S(8);
-    gPopH = R(y);
+    link(L"Sound settings", H_SOUND_OPEN);
+    p.End();
+    p.Finish();
 }
 
 static wstring TrayName(const TrayIcon& t) {
@@ -1683,111 +1749,185 @@ static wstring TrayName(const TrayIcon& t) {
 }
 
 static void PaintTray(Graphics* gp) {
-    gHots.clear();
+    PanelLayout p(gp);
     auto& icons = TrayIcons();
     gTrayView.clear();
     for (size_t i = 0; i < icons.size(); i++) if (!icons[i].hidden) gTrayView.push_back(i);
-    float W = gPopW = R(S(290)), pad = S(12), x0 = pad, x1 = W - pad, y = S(10);
-    TFont* fTitle = GetFont(1, S(13.5f));
-    TFont* fRow = GetFont(0, S(13));
-    if (gp) {
-        Txt(*gp, L"Background apps", RectF(x0, y, x1 - x0, S(24)), fTitle, Fg());
-        Txt(*gp, std::to_wstring(gTrayView.size()), RectF(x0, y, x1 - x0, S(24)), GetFont(0, S(12)), Fg(130), StringAlignmentFar);
-    }
-    y += S(30);
+    const float row = S(theme::kRow);
+    p.Heading(L"Background apps", std::to_wstring(gTrayView.size()));
+    p.Begin();
     for (size_t k = 0; k < gTrayView.size(); k++) {
         const TrayIcon& t = icons[gTrayView[k]];
-        RectF r(x0 - S(6), y, x1 - x0 + S(12), S(36));
-        gHots.push_back({ r, H_TRAY, (int)k });
-        bool h = HotIs(H_TRAY, (int)k);
+        p.HitRow(row, H_TRAY, (int)k);
         if (gp) {
-            if (h) FillRound(*gp, HoverColor(), r, S(7));
             Bitmap*& b = gTrayBmps[t.icon];
             if (!b && t.icon) b = FromHICON(t.icon);
-            if (b) DrawBitmapAt(*gp, b, x0 + S(14), y + S(18), R(S(16)));
-            Txt(*gp, TrayName(t), RectF(x0 + S(36), y, x1 - x0 - S(36), S(36)), fRow, Fg());
+            if (b) DrawBitmapAt(*gp, b, p.LeadX(), p.y + row / 2, R(S(16)));
+            Txt(*gp, TrayName(t), RectF(p.tx, p.y, p.x1 - p.tx, row), Body(), Text());
         }
-        y += S(36);
+        p.y += row;
     }
     if (gTrayView.empty()) {
-        if (gp) Txt(*gp, L"Nothing is running in the background", RectF(x0, y, x1 - x0, S(36)), fRow, Fg(130));
-        y += S(36);
+        if (gp) Txt(*gp, L"Nothing is running in the background", RectF(p.x0, p.y, p.x1 - p.x0, row), Body(), Text2());
+        p.y += row;
     }
-    if (gp) Txt(*gp, L"Right-click an app for its own menu (Quit\u2026)", RectF(x0, y + S(4), x1 - x0, S(24)), GetFont(0, S(11.5f)), Fg(120));
-    y += S(28) + S(8);
-    gPopH = R(y);
+    p.End();
+    const float line = S(theme::kSmallLine);
+    if (gp) Txt(*gp, L"Right-click an app for its own menu", RectF(p.x0, p.y, p.x1 - p.x0, line), Small(), Text2());
+    p.y += line + S(theme::kPanelPad);
+    p.Finish();
 }
 
+// ---- the appearance panel: one row of choices per setting
+static const Edge kEdgeOrder[] = { Edge::Left, Edge::Right, Edge::Top, Edge::Bottom };
+static const int kSizes[] = { 85, 100, 115, 130, 150 };
+static vector<wstring> gFontChoices;   // "" is the Windows font
+static void FindFontChoices() {        // only fonts this PC has
+    gFontChoices = { L"" };
+    for (auto f : { L"Aptos", L"Bahnschrift", L"Calibri", L"Verdana" })
+        if (gFontChoices.size() < 4 && HasFont(f)) gFontChoices.push_back(f);
+    bool listed = false;
+    for (auto& f : gFontChoices) listed = listed || f == gCfg.font;
+    if (!listed) { if (gFontChoices.size() == 4) gFontChoices.pop_back(); gFontChoices.push_back(gCfg.font); }   // typed into the settings file
+}
+struct LookGroup {
+    const wchar_t* title;
+    int (*count)();
+    wstring (*name)(int);
+    bool (*on)(int);
+    void (*pick)(Config&, int);
+    bool colours = false;   // show each choice in its own accent
+};
+static const LookGroup kLookGroups[] = {
+    { L"Material", [] { return (int)ARRAYSIZE(theme::kMaterialNames); }, [](int k) { return wstring(theme::kMaterialNames[k]); },
+      [](int k) { return (int)gCfg.material == k; }, [](Config& c, int k) { c.material = (theme::Material)k; } },
+    { L"Colours", [] { return 3; }, [](int k) { return wstring(k == 0 ? L"Windows" : k == 1 ? L"Dark" : L"Light"); },
+      [](int k) { return gCfg.theme == k; }, [](Config& c, int k) { c.theme = k; } },
+    { L"Accent", [] { return (int)ARRAYSIZE(theme::kAccents); }, [](int k) { return wstring(theme::kAccents[k].name); },
+      [](int k) { return EqI(gCfg.accent, theme::kAccents[k].name); }, [](Config& c, int k) { c.accent = theme::kAccents[k].name; }, true },
+    { L"Size", [] { return (int)ARRAYSIZE(kSizes); }, [](int k) { return std::to_wstring(kSizes[k]) + L"%"; },
+      [](int k) { return gCfg.size == kSizes[k]; }, [](Config& c, int k) { c.size = kSizes[k]; } },
+    { L"Font", [] { return (int)gFontChoices.size(); }, [](int k) { return gFontChoices[k].empty() ? wstring(L"Windows") : gFontChoices[k]; },
+      [](int k) { return gCfg.font == gFontChoices[k]; }, [](Config& c, int k) { c.font = gFontChoices[k]; } },
+    { L"Position", [] { return 4; }, [](int k) { return wstring(kEdgeNames[(int)kEdgeOrder[k]]); },
+      [](int k) { return gCfg.edge == kEdgeOrder[k]; }, [](Config& c, int k) { c.edge = kEdgeOrder[k]; } },
+};
+static void PaintLook(Graphics* gp) {
+    PanelLayout p(gp);
+    p.Heading(L"Appearance");
+    p.Begin();
+    p.y += S(theme::kInset);
+    const float h = S(32), line = S(theme::kSmallLine), rad = CardRadius();
+    for (int k = 0; k < (int)ARRAYSIZE(kLookGroups); k++) {
+        const LookGroup& grp = kLookGroups[k];
+        if (gp) Txt(*gp, grp.title, RectF(p.x0, p.y, p.x1 - p.x0, line), Small(), Text2());
+        p.y += line + S(4);
+        RectF track(p.x0, p.y, p.x1 - p.x0, h);
+        if (gp) FillRound(*gp, C(gLook.card), track, rad);
+        const int n = grp.count();
+        for (int i = 0; i < n; i++) {
+            float a = R(track.X + track.Width * i / n), b = R(track.X + track.Width * (i + 1) / n);
+            RectF r(a, p.y, b - a, h);
+            bool hot = p.Hit(r, H_LOOK, k * 16 + i);
+            if (!gp) continue;
+            bool on = grp.on(i);
+            if (on || hot) FillRound(*gp, on ? Accent() : Hover(), r, rad);
+            Color ink = on ? C(gLook.onAccent) : grp.colours ? C(theme::ReadableAccent(AccentBase(grp.name(i)), gDark)) : Text();
+            Txt(*gp, grp.name(i), r, grp.colours ? SmallStrong() : Small(), ink, StringAlignmentCenter, StringAlignmentCenter);
+        }
+        p.y += h + S(theme::kCardPad);
+    }
+    p.y -= S(theme::kInset);
+    p.End();
+    p.Finish();
+}
+
+static void PaintPanel(Graphics* gp);
+static int PopMargin() { return (int)ceilf(S(10)); }   // room around a popup for its shadow
+static POINT PopSlideBy() {   // how far an opening popup still is from its place, towards the dock
+    if (!gPopOpened) return { 0, 0 };
+    float t = std::clamp((float)(Now() - gPopOpened) / theme::kPanelIn, 0.f, 1.f);
+    int d = OutSign(gCfg.edge) * (int)lroundf((1 - EaseOut(t)) * S(theme::kPanelTravel));
+    return IsColumn(gCfg.edge) ? POINT{ d, 0 } : POINT{ 0, d };
+}
 static void RenderPopup() {
-    int w = (int)gPopW, h = (int)gPopH;
-    gPopSurf.Ensure(w, h);
+    const int w = (int)gPopW, h = (int)gPopH, m = PopMargin();
+    gPopSurf.Ensure(w + 2 * m, h + 2 * m);
     {
-        Bitmap bm(w, h, w * 4, PixelFormat32bppPARGB, gPopSurf.bits);
+        Bitmap bm(gPopSurf.w, gPopSurf.h, gPopSurf.w * 4, PixelFormat32bppPARGB, gPopSurf.bits);
         Graphics g(&bm);
         gTextSurf = &gPopSurf;
         g.Clear(Color(0, 0, 0, 0));
         Prep(g);
-        SolidBrush hit(Color(1, 0, 0, 0));
-        g.FillRectangle(&hit, 0, 0, w, h);
-        RectF rim(0.5f, 0.5f, w - 1.f, h - 1.f);
-        GraphicsPath rp; AddRound(rp, rim, GlassRadius() - 0.5f);
-        Pen rimPen(gDark ? Color(60, 255, 255, 255) : Color(40, 0, 0, 0), S(1));
-        g.DrawPath(&rimPen, &rp);
-        if (gPopKind == 3) PaintControl(&g);
-        else if (gPopKind == 4) PaintTray(&g);
+        g.TranslateTransform((float)m, (float)m);
+        const RectF panel(0, 0, (float)w, (float)h);
+        FillRound(g, Color(1, 0, 0, 0), panel, GlassRadius());   // fully clear pixels would let the mouse through
+        DrawPanelFrame(g, panel, GlassRadius());
+        for (auto& c : gCards) FillRound(g, C(gLook.card), c, CardRadius());
+        if (gPopKind >= 3) PaintPanel(&g);
         else for (int k = 0; k < (int)gPopRows.size(); k++) {
             PopRow& r = gPopRows[k];
             bool hov = k == gPopHover;
+            const float cy = r.rc.Y + r.rc.Height / 2, in = S(theme::kCardPad);
             if (gPopKind == 1) {
                 if (hov) {
-                    GraphicsPath p; AddRound(p, r.rc, S(8));
+                    GraphicsPath p; AddRound(p, r.rc, CardRadius());
                     p.AddRectangle(r.thumb);   // hole: keep the live thumbnail untinted
                     p.SetFillMode(FillModeAlternate);
-                    SolidBrush hb(HoverColor());
+                    SolidBrush hb(Hover());
                     g.FillPath(&hb, &p);
                 }
-                float tx = r.rc.X + S(8);
-                if (r.icon) { DrawBitmapAt(g, r.icon, tx + S(8), r.rc.Y + S(15), S(16)); tx += S(23); }
-                Txt(g, r.text, RectF(tx, r.rc.Y + S(4), r.rc.GetRight() - tx - S(32), S(22)), GetFont(0, S(12.5f)), Fg());
+                const float titleH = S(theme::kRow), mid = r.rc.Y + titleH / 2;
+                float tx = r.rc.X + S(theme::kPanelPad);
+                if (r.icon) { DrawBitmapAt(g, r.icon, tx + S(8), mid, S(16)); tx += S(24); }
+                Txt(g, r.text, RectF(tx, r.rc.Y, r.close.X - S(4) - tx, titleH), Body(), Text());
                 if (!r.th) {
-                    FillRound(g, TileColor(), r.thumb, S(6));
-                    Txt(g, L"No preview", r.thumb, GetFont(0, S(12)), Fg(150), StringAlignmentCenter, StringAlignmentCenter);
+                    FillRound(g, C(gLook.card), r.thumb, CardRadius());
+                    Txt(g, L"No preview", r.thumb, Small(), Text2(), StringAlignmentCenter, StringAlignmentCenter);
                 }
                 if (hov) {
-                    if (gPopHoverClose) FillRound(g, Color(255, 196, 43, 28), r.close, S(5));
+                    if (gPopHoverClose) FillRound(g, C(theme::kClose), r.close, CardRadius());
                     DrawIco(g, I_Dismiss, IcoBox(r.close.X + r.close.Width / 2, r.close.Y + r.close.Height / 2, R(S(16))),
-                            gPopHoverClose ? Color(255, 255, 255, 255) : Fg(220));
+                            gPopHoverClose ? C(theme::kWhite) : Text());
                 }
             } else if (k == 0) {
-                Txt(g, r.text, RectF(r.rc.X + S(8), r.rc.Y, r.rc.Width - S(110), r.rc.Height), GetFont(1, S(14)), Fg());
-                RectF btn(r.rc.GetRight() - S(98), r.rc.Y + S(5), S(96), r.rc.Height - S(10));
-                if (hov) FillRound(g, HoverColor(), btn, S(6));
-                Txt(g, L"Open folder", btn, GetFont(0, S(12.5f)), AccentText(), StringAlignmentCenter, StringAlignmentCenter);
-                Pen sep(Fg(gDark ? 34 : 36), S(1));
-                g.DrawLine(&sep, r.rc.X, r.rc.GetBottom() + S(2), r.rc.GetRight(), r.rc.GetBottom() + S(2));
+                RectF btn(r.rc.GetRight() - S(96), r.rc.Y + S(4), S(96), r.rc.Height - S(8));
+                Txt(g, r.text, RectF(r.rc.X + in, r.rc.Y, btn.X - r.rc.X - in, r.rc.Height), BodyStrong(), Text());
+                if (hov) FillRound(g, Hover(), btn, CardRadius());
+                Txt(g, L"Open folder", btn, Small(), Accent(), StringAlignmentCenter, StringAlignmentCenter);
             } else {
-                if (hov && !r.path.empty()) FillRound(g, HoverColor(), r.rc, S(7));
-                if (r.icon) DrawBitmapAt(g, r.icon, r.rc.X + S(22), r.rc.Y + r.rc.Height / 2, S(32));
-                float tx = r.rc.X + S(48);
-                float sw = r.sub.empty() ? 0 : S(56);
-                Txt(g, r.text, RectF(tx, r.rc.Y, r.rc.GetRight() - tx - sw - S(6), r.rc.Height), GetFont(0, S(12.5f)), r.path.empty() ? Fg(150) : Fg());
-                if (sw) Txt(g, r.sub, RectF(r.rc.GetRight() - sw - S(6), r.rc.Y, sw, r.rc.Height), GetFont(0, S(11)), Fg(140), StringAlignmentFar);
+                if (hov && !r.path.empty()) { RectF b = r.rc; b.Inflate(-S(theme::kInset), -S(2)); FillRound(g, Hover(), b, RowRadius()); }
+                const float lead = S(theme::kLead), tx = r.path.empty() ? r.rc.X + in : r.rc.X + 2 * in + lead, right = r.rc.GetRight() - in;
+                if (r.icon) DrawBitmapAt(g, r.icon, r.rc.X + in + lead / 2, cy, lead);
+                float sw = r.sub.empty() ? 0 : S(48);
+                Txt(g, r.text, RectF(tx, r.rc.Y, right - tx - sw, r.rc.Height), Body(), r.path.empty() ? Text2() : Text());
+                if (sw) Txt(g, r.sub, RectF(right - sw, r.rc.Y, sw, r.rc.Height), Small(), Text2(), StringAlignmentFar);
             }
         }
         g.Flush(FlushIntentionSync);
         gTextSurf = nullptr;
     }
-    gPopSurf.Present(gPop, gPopRect.left, gPopRect.top);
+    const POINT by = PopSlideBy();
+    gPopSurf.Present(gPop, gPopRect.left - m + by.x, gPopRect.top - m + by.y);
 }
 
-static void ShowPopupAt(int itemIndex) {
-    int w = (int)gPopW, h = (int)gPopH;
-    gPopRect = BoxBeside(gPanelScr, gCfg.edge, (int)S(12), w, h, ItemMidOnScreen(gItems[itemIndex]), gMon, (int)S(8));
-    RenderPopup();
+// Moves both popup windows to where they are in the opening slide
+static void PlacePopup() {
+    const POINT by = PopSlideBy();
+    const int m = PopMargin();
     HDWP d = BeginDeferWindowPos(2);
-    d = DeferWindowPos(d, gPop, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    d = DeferWindowPos(d, gPopGlass, gPop, gPopRect.left, gPopRect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    d = DeferWindowPos(d, gPop, HWND_TOPMOST, gPopRect.left - m + by.x, gPopRect.top - m + by.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    d = DeferWindowPos(d, gPopGlass, gPop, gPopRect.left + by.x, gPopRect.top + by.y, Width(gPopRect), Height(gPopRect), SWP_NOACTIVATE | SWP_SHOWWINDOW);
     EndDeferWindowPos(d);
+}
+
+static void ShowPopupAt(int itemIndex, bool slide = true) {
+    int w = (int)gPopW, h = (int)gPopH;
+    gPopRect = BoxBeside(gPanelScr, gCfg.edge, (int)gMargin, w, h, ItemMidOnScreen(gItems[itemIndex]), gMon, (int)gMargin);
+    // it doesn't slide when it replaces one that was just open: a refresh, or moving along the icons
+    gPopOpened = slide && Now() - gPopClosed > 0.3 ? Now() : 0;
+    RenderPopup();
+    PlacePopup();
     for (auto& r : gPopRows) {
         if (!r.th) continue;
         DWM_THUMBNAIL_PROPERTIES p = {};
@@ -1813,7 +1953,8 @@ static void OpenPreview(int i, bool force = false) {
     ClosePopup();
     gPopKind = 1; gPopKey = it.key; gPopHover = -1;
     Bitmap* icon = it.iconSrc.empty() ? it.fallback : CachedIcon(it.iconSrc, (int)R(S(16)));
-    float pad = S(8), cardW = S(250), titleH = S(30), maxTh = S(140), gap = S(6);
+    const float pad = S(theme::kPanelPad), in = S(theme::kPanelPad), gap = pad;
+    const float cardW = S(250), titleH = S(theme::kRow), maxTh = S(140);
     // the cards run the same way as the dock: stacked beside a column, side by side over a row
     const bool column = IsColumn(gCfg.edge);
     float maxLen = AlongLength(gMon, gCfg.edge) - S(40), at = pad, rowH = 0;
@@ -1822,7 +1963,7 @@ static void OpenPreview(int i, bool force = false) {
         wchar_t t[256] = {};
         GetWindowTextW(h, t, 256);
         r.text = CleanText(t);
-        float thW = cardW - S(16), thH = thW * 10 / 16.f;
+        float thW = cardW - 2 * in, thH = thW * 10 / 16.f;
         if (SUCCEEDED(DwmRegisterThumbnail(gPopGlass, h, &r.th))) {
             SIZE s;
             if (SUCCEEDED(DwmQueryThumbnailSourceSize(r.th, &s)) && s.cx > 0 && s.cy > 0) {
@@ -1831,12 +1972,12 @@ static void OpenPreview(int i, bool force = false) {
                 if (thH > maxTh) { thH = maxTh; thW = thH * ar; }
             }
         } else r.th = nullptr;
-        float cardH = titleH + thH + S(8), step = column ? cardH : cardW;
+        float cardH = titleH + thH + in, step = column ? cardH : cardW;
         if (at + step + pad > maxLen && !gPopRows.empty()) { if (r.th) DwmUnregisterThumbnail(r.th); break; }
         float x = column ? pad : at, y = column ? at : pad;
         r.rc = RectF(x, y, cardW, cardH);
         r.thumb = RectF(R(x + (cardW - thW) / 2), R(y + titleH), R(thW), R(thH));
-        r.close = RectF(x + cardW - S(30), y + S(3), S(26), S(24));
+        r.close = RectF(x + cardW - S(36), y + S(6), S(28), S(28));
         at += step + gap;
         rowH = std::max(rowH, cardH);
         gPopRows.push_back(r);
@@ -1879,10 +2020,11 @@ static void OpenStack(int i) {
     }
     size_t n = std::min<size_t>(files.size(), 12);
     std::partial_sort(files.begin(), files.begin() + n, files.end(), [](const F& a, const F& b) { return a.t > b.t; });
-    float pad = S(8), w = S(330), headH = S(38), rowH = S(44);
-    PopRow head; head.text = it.name; head.path = it.launch; head.rc = RectF(pad, pad, w - 2 * pad, headH);
+    const float pad = S(theme::kPanelPad), w = R(S(theme::kPanelWidth)), rowH = S(48);
+    PopRow head; head.text = it.name; head.path = it.launch; head.rc = RectF(pad, pad, w - 2 * pad, S(theme::kRow));
     gPopRows.push_back(head);
-    float y = pad + headH + S(6);
+    const float top = head.rc.GetBottom() + pad;
+    float y = top;
     for (size_t k = 0; k < n; k++) {
         PopRow r; r.text = files[k].name; r.path = it.launch + L"\\" + files[k].name; r.sub = Ago(files[k].t);
         r.icon = ShellIcon(r.path, (int)R(S(32)), true); r.ownIcon = true;
@@ -1891,12 +2033,17 @@ static void OpenStack(int i) {
         gPopRows.push_back(r);
     }
     if (!n) { PopRow r; r.text = L"Nothing here yet"; r.rc = RectF(pad, y, w - 2 * pad, rowH); y += rowH; gPopRows.push_back(r); }
-    gPopW = R(w);
+    gCards.push_back(RectF(pad, top, w - 2 * pad, y - top));
+    gPopW = w;
     gPopH = R(y + pad);
     ShowPopupAt(i);
 }
 
-// control centre (kind 3) and background apps (kind 4)
+static bool IsPanel() { return gPopKind >= 3; }
+static void PaintPanel(Graphics* gp) {
+    if (gPopKind == 3) PaintControl(gp); else if (gPopKind == 4) PaintTray(gp); else PaintLook(gp);
+}
+// control centre (kind 3), background apps (kind 4) and appearance (kind 5)
 static void OpenPanel(int kind, int i) {
     ClosePopup();
     gPopKind = kind; gPopKey = gItems[i].key;
@@ -1906,17 +2053,17 @@ static void OpenPanel(int kind, int i) {
         gNets = WifiNetworks();
         gDevs = AudioDevices();
         WifiScan();
-        PaintControl(nullptr);
-    } else PaintTray(nullptr);
+    } else if (kind == 5) FindFontChoices();
+    PaintPanel(nullptr);
     ShowPopupAt(i);
 }
 static void RefreshPanel() {
-    if (gPopKind != 3 && gPopKind != 4) return;
+    if (!IsPanel()) return;
     int i = FindItem(gPopKey);
     if (i < 0) { ClosePopup(); return; }
-    if (gPopKind == 3) PaintControl(nullptr); else PaintTray(nullptr);
+    PaintPanel(nullptr);
     float w = gPopW, h = gPopH;
-    if ((int)w != gPopRect.right - gPopRect.left || (int)h != gPopRect.bottom - gPopRect.top) ShowPopupAt(i);
+    if ((int)w != gPopRect.right - gPopRect.left || (int)h != gPopRect.bottom - gPopRect.top) ShowPopupAt(i, false);
     else RenderPopup();
 }
 
@@ -1980,11 +2127,11 @@ static void UpdateNotch() {
         g.Clear(Color(0, 0, 0, 0));
         Prep(g);
         for (int k = 3; k >= 1; k--) {
-            SolidBrush gl(Color((BYTE)(40 * (4 - k)), 255, 150, 40));
+            SolidBrush gl(Color((BYTE)(40 * (4 - k)), theme::kAttention.r, theme::kAttention.g, theme::kAttention.b));
             float ww = S(5) + k * S(2.2f);
             FillRound(g, &gl, bar(ww, S(2) + k * S(1.5f), S(6)), ww / 2);
         }
-        FillRound(g, Color(255, 255, 165, 55), bar(S(5.5f), S(6), S(5.5f)), S(2.5f));
+        FillRound(g, C(theme::kAttention), bar(S(5.5f), S(6), S(5.5f)), S(2.5f));
     }
     gNotchPos = { at.left, at.top };
     gNotchSurf.Present(gNotch, gNotchPos.x, gNotchPos.y, 0);
@@ -2016,7 +2163,7 @@ static void Frame() {
     gLastFrame = now;
     bool more = false, redraw = gDirty;
     if (gSlide != gSlideTarget) {
-        float step = dt / (gSlideTarget > gSlide ? 0.26f : gFastHide ? 0.1f : 0.2f);
+        float step = dt / (gSlideTarget > gSlide ? theme::kDockIn : gFastHide ? theme::kDockOutFast : theme::kDockOut);
         gSlide = gSlideTarget > gSlide ? std::min(1.f, gSlide + step) : std::max(0.f, gSlide - step);
         if (gSlide == 0 && gSlideTarget == 0) {
             TakeDown();
@@ -2026,6 +2173,10 @@ static void Frame() {
         }
         PlaceDock();
         if (gSlide != gSlideTarget) more = true;
+    }
+    if (gPopOpened) {
+        if (now - gPopOpened >= theme::kPanelIn) gPopOpened = 0; else more = true;
+        PlacePopup();
     }
     if (gVisible) {
         float k = 1 - expf(-dt / 0.05f);
@@ -2473,21 +2624,20 @@ static vector<wstring> RecentDocs(const wstring& aumid) {
 enum {
     C_OPEN = 1, C_NEW, C_ADMIN, C_PIN, C_UNPIN, C_UP, C_DOWN, C_LOCATION, C_CLOSE, C_EMPTYBIN, C_WINX, C_TASKMGR, C_SETTINGS,
     C_DATETIME, C_SOUND, C_NETWORK, C_BLUETOOTH, C_SHOWFILE, C_TASKBARSET, C_KILL,
-    C_ZOOM = 40, C_PREVIEWS, C_HIDETB, C_AUTOSTART, C_THEME0, C_THEME1, C_THEME2, C_SIZE_S, C_SIZE_M, C_SIZE_L, C_EDIT, C_RELOAD, C_QUIT, C_ALLSCREENS,
-    C_EDGE0 = 80,   // + Edge
+    C_ZOOM = 40, C_PREVIEWS, C_HIDETB, C_AUTOSTART, C_LOOK, C_EDIT, C_RELOAD, C_QUIT, C_ALLSCREENS,
     C_RECENT_BASE = 100
 };
 
 static void ReloadAll();
 
 // The menus are ordinary Win32 popup menus (keyboard, submenus and dismissal come for free) with owner-drawn
-// rows, sized and spaced like Windows 11's own shell menus (Win+X): 40 px rows, 15 px text, rounded hover.
+// rows, in the same colours, text and corners as the panels (theme.h), minus the blur, which Windows doesn't give menus.
 // Rows are only measured and painted while a menu is open; nothing is kept afterwards.
 struct MenuRow { wstring text; HMENU sub = nullptr; bool sep = false, header = false, checked = false, disabled = false, gutter = false; };
 static std::deque<MenuRow> gMenuRows;
 static Surface gMenuSurf;
 static HBRUSH gMenuBrush;
-static COLORREF MenuBg() { return gDark ? RGB(44, 44, 44) : RGB(249, 249, 249); }
+static COLORREF MenuBg() { return RGB(gLook.surface.r, gLook.surface.g, gLook.surface.b); }
 static void OwnerDrawMenu(HMENU m) {
     int n = GetMenuItemCount(m);
     bool gutter = false;
@@ -2517,7 +2667,7 @@ static void OwnerDrawMenu(HMENU m) {
     inf.hbrBack = gMenuBrush;
     SetMenuInfo(m, &inf);
 }
-static TFont* MenuFont(const MenuRow& r) { return r.header ? GetFont(1, S(12.f)) : GetFont(0, S(15.f)); }
+static TFont* MenuFont(const MenuRow& r) { return r.header ? SmallStrong() : Body(); }
 static void MeasureMenuRow(MEASUREITEMSTRUCT* mis) {
     auto* r = (MenuRow*)mis->itemData;
     if (!r) return;
@@ -2527,7 +2677,7 @@ static void MeasureMenuRow(MEASUREITEMSTRUCT* mis) {
     w = std::max(w, S(r->header ? 0.f : 180.f));
     // Windows adds a check-mark's width to every owner-drawn row; take it back so our padding is the padding
     mis->itemWidth = (UINT)std::max(1.f, w - (float)(GetSystemMetrics(SM_CXMENUCHECK) - 1));
-    mis->itemHeight = (UINT)S(r->header ? 32.f : 40.f);
+    mis->itemHeight = (UINT)S(r->header ? 32.f : theme::kMenuRow);
 }
 static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
     auto* r = (MenuRow*)dis->itemData;
@@ -2544,12 +2694,12 @@ static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
         COLORREF bg = MenuBg();
         g.Clear(Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
         if (r->sep) {
-            SolidBrush line(gDark ? Color(255, 64, 64, 64) : Color(255, 224, 224, 224));
+            SolidBrush line(C(gLook.line));
             g.FillRectangle(&line, 0, h / 2, w, std::max(1, (int)S(1)));
         } else {
             bool hot = (dis->itemState & ODS_SELECTED) && !r->disabled;
-            if (hot) FillRound(g, gDark ? Color(255, 61, 61, 61) : Color(255, 234, 234, 234), RectF(S(4), S(2), (float)w - S(8), (float)h - S(4)), S(5));
-            Color fg = r->header ? Fg(150) : r->disabled ? Fg(100) : Fg(gDark ? 255 : 230);
+            if (hot) FillRound(g, Hover(), RectF(S(theme::kInset), 0, (float)w - S(2 * theme::kInset), (float)h), theme::Inner(GlassRadius(), S(theme::kInset)));
+            Color fg = r->header ? Text2() : r->disabled ? Off() : Text();
             float x = S(16);
             if (r->gutter) {
                 if (r->checked) {   // a Fluent-style tick, centred in the gutter
@@ -2565,7 +2715,7 @@ static void DrawMenuRow(DRAWITEMSTRUCT* dis) {
             Txt(g, r->text, RectF(x, 0, right - x, (float)h), MenuFont(*r), fg);
             if (r->sub) {   // our own chevron; the system's is clipped away below
                 float cx = (float)w - S(20.f), cy = h / 2.f;
-                Pen pen(Fg(r->disabled ? 100 : 200), S(1.2f));
+                Pen pen(r->disabled ? Off() : Text2(), S(1.2f));
                 pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
                 PointF pts[] = { { cx - S(2), cy - S(4) }, { cx + S(2), cy }, { cx - S(2), cy + S(4) } };
                 g.DrawLines(&pen, pts, 3);
@@ -2689,23 +2839,12 @@ static int RunMenu(HMENU m) {
 }
 
 static void AppendSettings(HMENU s) {
-    HMENU theme = CreatePopupMenu(), size = CreatePopupMenu(), edge = CreatePopupMenu();
-    for (Edge e : { Edge::Left, Edge::Right, Edge::Top, Edge::Bottom })
-        AppendMenuW(edge, MF_STRING | (gCfg.edge == e ? MF_CHECKED : 0), C_EDGE0 + (int)e, kEdgeNames[(int)e]);
-    AppendMenuW(theme, MF_STRING | (gCfg.theme == 0 ? MF_CHECKED : 0), C_THEME0, L"Follow Windows");
-    AppendMenuW(theme, MF_STRING | (gCfg.theme == 1 ? MF_CHECKED : 0), C_THEME1, L"Dark");
-    AppendMenuW(theme, MF_STRING | (gCfg.theme == 2 ? MF_CHECKED : 0), C_THEME2, L"Light");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 36 ? MF_CHECKED : 0), C_SIZE_S, L"Small");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 44 ? MF_CHECKED : 0), C_SIZE_M, L"Medium");
-    AppendMenuW(size, MF_STRING | (gCfg.iconSize == 56 ? MF_CHECKED : 0), C_SIZE_L, L"Large");
+    AppendMenuW(s, MF_STRING, C_LOOK, L"Appearance\u2026");   // position, theme, size, font and accent
     AppendMenuW(s, MF_STRING | (gCfg.hoverZoom > 100 ? MF_CHECKED : 0), C_ZOOM, L"Magnify on hover");
     AppendMenuW(s, MF_STRING | (gCfg.previews ? MF_CHECKED : 0), C_PREVIEWS, L"Window previews on hover");
     AppendMenuW(s, MF_STRING | (gCfg.hideTaskbar ? MF_CHECKED : 0), C_HIDETB, L"Hide the Windows taskbar");
     AppendMenuW(s, MF_STRING | (gCfg.allScreens ? MF_CHECKED : 0), C_ALLSCREENS, L"Show on every screen");
     AppendMenuW(s, MF_STRING | (AutoStartOn() ? MF_CHECKED : 0), C_AUTOSTART, L"Start with Windows");
-    AppendMenuW(s, MF_POPUP, (UINT_PTR)edge, L"Position");
-    AppendMenuW(s, MF_POPUP, (UINT_PTR)theme, L"Theme");
-    AppendMenuW(s, MF_POPUP, (UINT_PTR)size, L"Icon size");
     AppendMenuW(s, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(s, MF_STRING, C_EDIT, L"Edit settings file\u2026");
     AppendMenuW(s, MF_STRING, C_RELOAD, L"Reload settings");
@@ -2734,6 +2873,24 @@ static void UseConfig(const Config& next) {
     }
 }
 
+// The appearance panel, beside the background-apps button. It stays a few seconds without the pointer, because a change
+// can move it away from under it.
+static void OpenLook() {
+    if (!gVisible || gSlideTarget == 0) Show(gCur);
+    int i = FindItem(L"tray");
+    if (i < 0) return;
+    OpenPanel(5, i);
+    gPeekUntil = gPopLastIn = Now() + 3;
+}
+static void PickLook(int arg) {
+    const LookGroup& grp = kLookGroups[arg / 16];
+    Config next = gCfg;
+    grp.pick(next, arg % 16);
+    UseConfig(next);
+    SaveConfig();
+    OpenLook();
+}
+
 static bool HandleSettings(int cmd) {
     Config next = gCfg;
     switch (cmd) {
@@ -2741,12 +2898,8 @@ static bool HandleSettings(int cmd) {
     case C_PREVIEWS: next.previews = !next.previews; break;
     case C_HIDETB: next.hideTaskbar = !next.hideTaskbar; break;
     case C_ALLSCREENS: next.allScreens = !next.allScreens; break;
-    case C_EDGE0: case C_EDGE0 + 1: case C_EDGE0 + 2: case C_EDGE0 + 3: next.edge = (Edge)(cmd - C_EDGE0); break;
+    case C_LOOK: OpenLook(); return true;
     case C_AUTOSTART: SetAutoStart(!AutoStartOn()); return true;
-    case C_THEME0: case C_THEME1: case C_THEME2: next.theme = cmd - C_THEME0; break;
-    case C_SIZE_S: case C_SIZE_M: case C_SIZE_L:
-        next.iconSize = cmd == C_SIZE_S ? 36 : cmd == C_SIZE_M ? 44 : 56;   // even ~25% steps: 32 felt tiny and 48 already felt large
-        break;
     case C_EDIT: Open(L"notepad.exe", (L"\"" + gCfgPath + L"\"").c_str()); return true;
     case C_RELOAD: {
         Config old = gCfg;
@@ -2994,6 +3147,7 @@ static void ClickHot(const Hot& h, bool right) {
         }
         break;
     case H_SOUND_OPEN: ClosePopup(); Open(L"ms-settings:sound"); break;
+    case H_LOOK: PickLook(h.arg); break;
     case H_TRAY: {
         auto& icons = TrayIcons();
         if (h.arg < (int)gTrayView.size() && gTrayView[h.arg] < icons.size()) {
@@ -3120,8 +3274,9 @@ static LRESULT CALLBACK EdgeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static LRESULT CALLBACK PopProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DPICHANGED) return 0;
-    bool panel = gPopKind == 3 || gPopKind == 4;
-    float x = (float)GET_X_LPARAM(l), y = (float)GET_Y_LPARAM(l);
+    const bool panel = IsPanel();
+    const float rim = (float)PopMargin();   // the window is larger than the panel, for its shadow
+    float x = GET_X_LPARAM(l) - rim, y = GET_Y_LPARAM(l) - rim;
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_MOUSEMOVE: {
@@ -3185,7 +3340,7 @@ static LRESULT CALLBACK PopProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gPopKind == 3) {
             POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
             ScreenToClient(h, &pt);
-            const Hot* ht = HotAt((float)pt.x, (float)pt.y);
+            const Hot* ht = HotAt(pt.x - rim, pt.y - rim);
             if (ht && (ht->id == H_SLIDER || ht->id == H_MUTE)) {
                 AudioSetVolume(gAud.volume + 0.02f * GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA);
             }
@@ -3317,7 +3472,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HOTKEY:
         if (gVisible && gSlideTarget == 1) Hide(); else Show(CursorScreen(), true);
         return 0;
-    case WM_APP_SHOW: Show(CursorScreen(), true); return 0;
+    case WM_APP_SHOW: Show(CursorScreen(), true); if (w) OpenLook(); return 0;
     case WM_APP_HIDETB: if (gCfg.hideTaskbar) { ShowTray(true); ApplyWorkArea(); } return 0;
     case WM_APP_SYS:
         switch (w) {
@@ -3383,11 +3538,11 @@ static void Register(const wchar_t* name, WNDPROC proc, HBRUSH bg = nullptr) {
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gInst = hi;
     gSelfPid = GetCurrentProcessId();
-    bool quit = cmd && wcsstr(cmd, L"--quit");
+    bool quit = cmd && wcsstr(cmd, L"--quit"), look = cmd && wcsstr(cmd, L"--appearance");
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\Glide.Dock.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS || quit) {
-        // second launch: show the running dock, or close it cleanly with --quit
-        if (HWND o = FindWindowW(L"GlideDock", nullptr)) PostMessageW(o, quit ? WM_CLOSE : WM_APP_SHOW, 0, 0);
+        // second launch: show the running dock, open its appearance panel with --appearance, or close it cleanly with --quit
+        if (HWND o = FindWindowW(L"GlideDock", nullptr)) PostMessageW(o, quit ? WM_CLOSE : WM_APP_SHOW, look, 0);
         return 0;
     }
     OleInitialize(nullptr);

@@ -45,11 +45,18 @@ jobs:
         shell: powershell
         run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
 
+      - name: Test the appearance panel
+        if: always()
+        shell: powershell
+        run: .\tools\test-look.ps1 -Exe .\Glide.exe -Out look
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Position screenshots
-          path: position
+          name: Screenshots
+          path: |
+            position
+            look
           retention-days: 7
 
       - uses: actions/upload-artifact@v4
