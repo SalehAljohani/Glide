@@ -11,8 +11,10 @@ public static class U { [DllImport("user32.dll", CharSet=CharSet.Unicode)] publi
 New-Item -ItemType Directory -Force $Out | Out-Null
 $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 $img = New-Object Drawing.Bitmap $s.Width, $s.Height; $g = [Drawing.Graphics]::FromImage($img)
-$br = New-Object Drawing.Drawing2D.LinearGradientBrush $s, ([Drawing.Color]::Orange), ([Drawing.Color]::MediumSlateBlue), 60; $g.FillRectangle($br, $s)
-for ($i = 0; $i -lt 40; $i++) { $g.FillRectangle($(if ($i % 2) { [Drawing.Brushes]::White } else { [Drawing.Brushes]::DarkGreen }), 0, $i * 48, $s.Width, 10); $g.DrawString(('Text behind the glass ' * 9), (New-Object Drawing.Font 'Segoe UI', 14), [Drawing.Brushes]::Black, 0, $i * 48 + 14) }
+$g.TextRenderingHint = 'AntiAlias'; $br = New-Object Drawing.Drawing2D.LinearGradientBrush $s, ([Drawing.Color]::Orange), ([Drawing.Color]::MediumSlateBlue), 60; $g.FillRectangle($br, $s)
+$g.SmoothingMode = 'AntiAlias'
+foreach ($b in @(620, 40, 300, 'Gold'), @(760, 330, 380, 'DeepPink'), @(480, 520, 360, 'DeepSkyBlue'), @(880, 20, 200, 'SpringGreen'), @(120, 560, 300, 'White')) { $g.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.Color]::FromName($b[3]))), $b[0], $b[1], $b[2], $b[2]) }
+for ($i = 0; $i -lt 12; $i++) { $g.DrawString(('Text behind the glass ' * 9), (New-Object Drawing.Font 'Segoe UI', 14), [Drawing.Brushes]::Black, 0, $i * 68 + 14) }
 $f = New-Object Windows.Forms.Form; $f.FormBorderStyle = 'None'; $f.StartPosition = 'Manual'; $f.Bounds = $s; $f.BackgroundImage = $img; $f.Show(); $f.Activate()
 [void][U]::SetCursorPos(200, 200)
 $env:GLIDE_PROTOTYPE = $Options

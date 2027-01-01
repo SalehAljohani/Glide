@@ -236,6 +236,8 @@ static void Build() {
             return D2D1::RoundedRect(D2D1::RectF(gX - out, gY - out + down, gX + gW + out, gY + gH + out + down), r + out, r + out);
         };
         int n = (int)S(22);
+        b->SetColor(D2D1::ColorF(0, 0, 0, 0.27f));   // it sits lower than the panel, so its middle shows below it
+        dc->FillRoundedRectangle(panel(0, S(4)), b.get());
         for (int k = 1; k <= n; k++) {
             float t = 1 - (float)k / (n + 1);
             b->SetColor(D2D1::ColorF(0, 0, 0, 0.3f * t * t));
