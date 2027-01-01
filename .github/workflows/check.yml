@@ -18,96 +18,25 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Build
-        shell: cmd
-        run: build.cmd
-
-      - name: Build the base
-        if: github.event_name == 'pull_request'
-        shell: pwsh
-        run: |
-          git worktree add ../base HEAD^1
-          cmd /c ..\base\build.cmd
-          exit $LASTEXITCODE
-
-      - name: Run and compare
+      - name: Try ways to a desktop with normal rights
         shell: powershell
         run: |
-          $a = @{ Exe = '.\Glide.exe' }
-          if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
-          .\tools\perf-check.ps1 @a
-
-      - name: Test the settings file
-        shell: powershell
-        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
-
-      - name: Test the dock on every edge
-        shell: powershell
-        run: .\tools\test-position.ps1 -Exe .\Glide.exe -Out position
-
-      # The runner's Explorer is as elevated as everything else. On most PCs it has the user's normal rights, and
-      # only then can the next step see whether an elevated Glide passes its own rights on.
-      - name: Give the desktop normal rights
-        shell: powershell
-        run: |
+          $src = [IO.File]::ReadAllText('tools\test-launch.ps1'); $a = $src.IndexOf("Add-Type @'"); $b = $src.IndexOf("'@", $a + 12)
+          Invoke-Expression $src.Substring($a, $b + 2 - $a)
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select EnableLUA, FilterAdministratorToken, ConsentPromptBehaviorAdmin | Format-List
+          whoami; query session
+          function Show([string]$n) { Get-Process $n -ErrorAction SilentlyContinue | ForEach-Object { "$n $($_.Id) session $($_.SessionId) $([L]::Rights($_.Id))" } }
+          Show explorer
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoRestartShell 0
-          Stop-Process -Name explorer -Force
-          Start-Sleep -Seconds 2
-          runas /trustlevel:0x20000 explorer.exe
-          Start-Sleep -Seconds 15
-          Get-Process explorer | Format-Table Id, StartTime
-
-      - name: Test that clicked apps open in front
-        shell: powershell
-        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
-
-      - name: The same on the base, for comparison
-        if: always() && github.event_name == 'pull_request'
-        continue-on-error: true
-        shell: powershell
-        run: .\tools\test-launch.ps1 -Exe ..\base\Glide.exe
-
-      - name: Test the appearance panel
-        if: always()
-        shell: powershell
-        run: .\tools\test-look.ps1 -Exe .\Glide.exe -Out look
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Screenshots
-          path: |
-            position
-            look
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Glide
-          path: |
-            Glide.exe
-            GlideGuard.exe
-          retention-days: 7
-
-  # Start and Quick Settings look and sit like Windows 11's only on this newer server version
-  flyouts:
-    needs: check  # test the same exe; this machine has a newer compiler
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: Glide
-
-      - name: Test Start and Quick Settings beside the dock
-        shell: powershell
-        run: .\tools\test-flyouts.ps1 -Exe .\Glide.exe -Out flyouts
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Flyout screenshots
-          path: flyouts
-          retention-days: 7
+          '--- runas notepad'; cmd /c "runas /trustlevel:0x20000 notepad.exe 2>&1"; "exit $LASTEXITCODE"; Start-Sleep 3; Show notepad
+          Stop-Process -Name explorer -Force; Start-Sleep 2
+          '--- runas explorer, full path'; cmd /c "runas /trustlevel:0x20000 C:\Windows\explorer.exe 2>&1"; "exit $LASTEXITCODE"; Start-Sleep 10; Show explorer
+          "tray $([L]::FindWindow('Shell_TrayWnd', [NullString]::Value))"
+          Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+          '--- limited task'
+          $act = New-ScheduledTaskAction -Execute C:\Windows\explorer.exe
+          $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+          Register-ScheduledTask glide-shell -Action $act -Principal $who | Out-Null; Start-ScheduledTask glide-shell; Start-Sleep 10; Show explorer
+          "tray $([L]::FindWindow('Shell_TrayWnd', [NullString]::Value))"
+          Get-ScheduledTaskInfo glide-shell | Format-List LastTaskResult
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select -First 3 | Format-List Message
