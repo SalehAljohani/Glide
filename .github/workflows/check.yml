@@ -40,5 +40,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Glide
-          path: Glide.exe
+          path: |
+            Glide.exe
+            GlideGuard.exe
           retention-days: 7
