@@ -11,7 +11,9 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 
 - **Stay lightweight.** 0% CPU while hidden: no timers or polling, wake only on OS events. Keep RAM tiny.
   No new dependencies or runtimes without asking first.
-- **Look macOS-like** and follow Windows dark/light mode and the accent colour.
+- **One look.** Every size, corner, text style, colour and material comes from `src/theme.h`: no one-off numbers in
+  drawing code. Two text sizes, inner corners follow outer ones, and everything scales with the one size setting.
+  By default follow Windows dark/light mode, accent colour and font.
 - Keep the repo clean: no personal paths, usernames, local file references or secrets in code, docs or commits.
 - Third-party assets need a compatible licence and an entry in `THIRD-PARTY-NOTICES.md`.
 
@@ -21,6 +23,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 |---|---|
 | `src/glide.cpp` | dock window, drawing, menus, popups, settings |
 | `src/edge.h` | rectangle maths for the four screen edges; nothing else may assume a side |
+| `src/theme.h` | the look: sizes, text, corners, colours and materials, as plain numbers |
 | `src/guard.cpp` | `GlideGuard.exe`: gives the taskbar back if Glide is killed or crashes |
 | `src/system.cpp/.h` | Wi-Fi, Bluetooth, audio, network status |
 | `src/tray.cpp/.h` | notification-area (background apps) list |
@@ -32,6 +35,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 | `tools/perf-check.ps1` | runs a build, shows/hides the dock and checks idle CPU, RAM, handles, threads and show time, optionally against another build |
 | `tools/test-position.ps1` | checks the dock, its slide and its popups on all four edges of every screen, and idle CPU |
 | `tools/test-settings.ps1` | checks the settings file: size migration, typed sizes, saved pins |
+| `tools/test-look.ps1` | clicks through the appearance panel, checks each choice applies and is saved, and takes screenshots of the themes |
 | `tools/test-menu-dismiss.ps1` | checks the right-click menu opens clear of Start and always closes, and idle CPU/RAM |
 | `tools/test-taskbar-restore.ps1` | kills Glide in several ways and checks the Windows taskbar comes back, and idle CPU/RAM |
 

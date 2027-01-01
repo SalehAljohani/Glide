@@ -68,11 +68,11 @@ if (Test-Path $keep) { throw "$keep is left from an earlier run: check it and mo
 New-Item -ItemType Directory -Force $dir | Out-Null
 $had = Test-Path $ini
 if ($had) { Copy-Item $ini $keep }
-$base = if ($had) { [IO.File]::ReadAllText($ini) } else { "[Dock]`r`nVersion=1`r`n" }
-$base = $base -replace '(?m)^(Edge|AllScreens|IconSize|ShowDelay)=.*\r?\n', ''
+$base = if ($had) { [IO.File]::ReadAllText($ini) } else { "[Dock]`r`nVersion=2`r`n" }
+$base = $base -replace '(?m)^(Edge|AllScreens|IconSize|Size|ShowDelay)=.*\r?\n', ''
 try {
     foreach ($edge in 'Left', 'Right', 'Top', 'Bottom') {
-        $text = ([regex]'\[Dock\]\r?\n').Replace($base, "[Dock]`r`nEdge=$edge`r`nIconSize=44`r`n", 1)
+        $text = ([regex]'\[Dock\]\r?\n').Replace($base, "[Dock]`r`nEdge=$edge`r`nSize=100`r`n", 1)
         [IO.File]::WriteAllText($ini, $text, [Text.Encoding]::Unicode)
         $mid = [D]::Screens[0]
         [D]::Move(($mid.L + $mid.R) / 2, ($mid.T + $mid.B) / 2)
@@ -101,18 +101,20 @@ try {
             $gap = switch ($edge) { 'Left' { $g.L - $s.L } 'Right' { $s.R - $g.R } 'Top' { $g.T - $s.T } 'Bottom' { $s.B - $g.B } }
             $off = if ($column) { ($g.T + $g.B) / 2 - $cy } else { ($g.L + $g.R) / 2 - $cx }
             Check "$name`: pushing the edge shows the dock" ($ms -ge 0) "$ms ms"
-            Check "$name`: sits against the edge, centred" ([math]::Abs($gap - 6 * $z) -le 1 -and [math]::Abs($off) -le 1) "dock $g"
+            Check "$name`: sits against the edge, centred" ([math]::Abs($gap - 8 * $z) -le 1 -and [math]::Abs($off) -le 1) "dock $g"
             Check "$name`: inside its screen" ($g.L -ge $s.L -and $g.T -ge $s.T -and $g.R -le $s.R -and $g.B -le $s.B)
             Check "$name`: never slides over another screen" (-not $stray) $stray
             Shot "$edge-$($k + 1)-dock" $s
             # click the background-apps control, next to the clock at the end of the dock
-            if ($column) { [D]::Click($script:dock, ($g.L + $g.R) / 2, $g.B - 81 * $z) } else { [D]::Click($script:dock, $g.R - 105 * $z, ($g.T + $g.B) / 2) }
+            if ($column) { [D]::Click($script:dock, ($g.L + $g.R) / 2, $g.B - 70 * $z) } else { [D]::Click($script:dock, $g.R - 96 * $z, ($g.T + $g.B) / 2) }
             $pop = [D]::FindWindow('GlidePop', [NullString]::Value)
             $up = Wait-For { [D]::IsWindowVisible($pop) } 1000
+            Start-Sleep -Milliseconds 300   # it slides into place
             $r = [D]::Rect($pop)
+            $m = [int][math]::Ceiling(10 * $z); $r.L += $m; $r.T += $m; $r.R -= $m; $r.B -= $m   # without the room for its shadow
             Shot "$edge-$($k + 1)-popup" $s
             $beside = switch ($edge) { 'Left' { $r.L - $g.R } 'Right' { $g.L - $r.R } 'Top' { $r.T - $g.B } 'Bottom' { $g.T - $r.B } }
-            Check "$name`: popup opens beside the dock, on the same screen" ($up -ge 0 -and [math]::Abs($beside - 12 * $z) -le 1 -and
+            Check "$name`: popup opens beside the dock, on the same screen" ($up -ge 0 -and [math]::Abs($beside - 8 * $z) -le 1 -and
                 $r.L -ge $s.L -and $r.T -ge $s.T -and $r.R -le $s.R -and $r.B -le $s.B) "popup $r"
             [D]::Move($cx, $cy)
             Check "$name`: hides again" ((Wait-For $hidden 4000) -ge 0)

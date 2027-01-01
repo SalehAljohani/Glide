@@ -56,10 +56,22 @@ Needs Windows 11 (x64). Windows SmartScreen may warn because the exe isn't code-
 ## Settings and quitting
 
 Glide has its own icon in the background-apps list. Click it, or right-click the dock → **Glide**, for:
-magnify, previews, hide the Windows taskbar, show on every screen, start with Windows, position, theme, icon size and **Quit Glide**.
+magnify, previews, hide the Windows taskbar, show on every screen, start with Windows and **Quit Glide**.
+
+**Appearance…** there opens a panel where every choice applies right away:
+
+| | |
+|---|---|
+| Material | **Glass** (see-through blur), **Frosted** (blur you can hardly see through) or **Solid** (plain; black in dark mode) |
+| Colours | follow Windows, dark or light |
+| Accent | the Windows one, blue, amber or rose |
+| Size | 85% to 150%, for icons, text, panels and menus together |
+| Font | the Windows one, or another that your PC has |
+| Position | left, right, top or bottom |
 
 The settings file is `%APPDATA%\Glide\glide.ini`. Use "Edit settings file…" and then "Reload settings".
-That file also has `ShowDelay` and `HideDelay` (ms) and the pin list.
+That file also has `ShowDelay` and `HideDelay` (ms) and the pin list, and takes any `Size` from 70 to 200,
+any installed `Font`, and an `Accent` like `#2f6fed`.
 On first run Glide takes over the pins from the old `%APPDATA%\Perch\perch.ini`.
 
 Glide adds itself to the Start menu, so you can start it again from there.
@@ -85,7 +97,7 @@ tools\rebuild-and-restart.ps1   # dev loop: quit, rebuild, start
 tools\gen-icons.ps1             # regenerates src\icons.h from Fluent UI System Icons SVGs
 ```
 
-Running `Glide.exe` again while it's already running just shows the dock.
+Running `Glide.exe` again while it's already running just shows the dock. `Glide.exe --appearance` opens the appearance panel too.
 
 Limits: emoji in window titles are left out (GDI+ cannot draw them).
 
