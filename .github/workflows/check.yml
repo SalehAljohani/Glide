@@ -47,7 +47,7 @@ jobs:
 
       - name: Test that clicked apps open in front
         shell: powershell
-        run: .\tools\test-launch.ps1 -Exe .\Glide.exe
+        run: .\tools\test-launch.ps1 -Exe .\Glide.exe -Out position
 
       - name: The same on the base, for comparison
         if: always() && github.event_name == 'pull_request'

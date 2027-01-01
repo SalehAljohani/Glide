@@ -2,9 +2,9 @@
 # the same rights as the desktop (an elevated Glide must not pass its own on). Uses real mouse clicks on a dock with
 # its own pins, so leave the mouse alone while it runs (about a minute). Closes a running Glide first (start it again
 # afterwards); your own settings file is put back at the end.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-launch.ps1 -Exe .\Glide.exe
-param([Parameter(Mandatory)][string]$Exe, [int]$Clicks = 3)
-Add-Type -AssemblyName System.Windows.Forms
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-launch.ps1 -Exe .\Glide.exe [-Out <folder for PNGs of failures>]
+param([Parameter(Mandatory)][string]$Exe, [int]$Clicks = 3, [string]$Out)
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class L {
@@ -62,6 +62,13 @@ function Wait-For([scriptblock]$cond, [int]$ms) {
     return -1
 }
 $script:fails = 0
+function Shot([string]$name) {
+    if (-not $Out) { return }
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object Drawing.Bitmap $s.Width, $s.Height
+    $g = [Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($s.X, $s.Y, 0, 0, $bmp.Size); $g.Dispose()
+    $bmp.Save((Join-Path $Out "$name.png")); $bmp.Dispose()
+}
 function Check([string]$what, [bool]$ok, [string]$detail) { "$(if ($ok) { 'ok  ' } else { 'FAIL' }) $what$(if ($detail) { " | $detail" })"; if (-not $ok) { $script:fails++ } }
 
 $shell = [L]::FindWindow('Shell_TrayWnd', [NullString]::Value)
@@ -105,11 +112,12 @@ try {
             Start-Sleep -Milliseconds 500
             # Start is first, then the pins: 12 px padding, 44 px icons 11 px apart
             $d = [L]::Glass(); $z = [L]::Scale($script:dock)
-            $sent = [L]::Click([int](($d.L + $d.R) / 2), [int]($d.T + (12 + ($i + 1) * 55 + 22) * $z))
+            $x = [int](($d.L + $d.R) / 2); $y = [int]($d.T + (12 + ($i + 1) * 55 + 22) * $z)
+            $sent = [L]::Click($x, $y)
             $script:p = $null
             $opened = Wait-For { $script:p = Get-Process $pin.App -ErrorAction SilentlyContinue | Where-Object { $old -notcontains $_.Id } | Select-Object -First 1; $null -ne $script:p } 8000
             Check "$name`: opens" ($front -and $sent -and $opened -ge 0) "$opened ms, other app in front before: $front"
-            if (-not $script:p) { continue }
+            if (-not $script:p) { Shot "$($pin.App)-$n"; "     clicked $x,$y on the dock at $($d.L),$($d.T),$($d.R),$($d.B)"; continue }
             $mine += $script:p
             $ms = Wait-For { [L]::Pid([L]::GetForegroundWindow()) -eq $script:p.Id } 4000
             Check "$name`: comes to the front" ($ms -ge 0) "$ms ms"
