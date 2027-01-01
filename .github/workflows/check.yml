@@ -37,6 +37,10 @@ jobs:
           if (Test-Path ..\base\Glide.exe) { $a.Base = '..\base\Glide.exe' }
           .\tools\perf-check.ps1 @a
 
+      - name: Test the settings file
+        shell: powershell
+        run: .\tools\test-settings.ps1 -Exe .\Glide.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: Glide
