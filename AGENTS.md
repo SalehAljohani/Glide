@@ -28,6 +28,7 @@ C++17 / Win32 / GDI+ (shapes) / DirectWrite + Direct2D (text) / DWM, one small e
 | `tools/test-notch.ps1` | checks the attention notch pulses then disappears, and idle CPU/RAM |
 | `tools/test-start-close.ps1` | times how long closing Start takes to settle (Windows vs the dock), and idle CPU/RAM |
 | `tools/perf-check.ps1` | runs a build, shows/hides the dock and checks idle CPU, RAM, handles, threads and show time, optionally against another build |
+| `tools/test-settings.ps1` | checks the settings file: size migration, typed sizes, saved pins |
 | `tools/test-menu-dismiss.ps1` | checks the right-click menu opens clear of Start and always closes, and idle CPU/RAM |
 
 ## Build and test
